@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OPTIMUS // Anchor Yard</title>
+    <link rel="stylesheet" href="./src/style.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./vendor/three.module.min.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <canvas id="game-canvas"></canvas>
+
+    <!-- HUD (shown during active play) -->
+    <div id="hud" class="hud hidden">
+      <!-- Top Left: Mode & Blueprint Status -->
+      <div class="hud-panel hud-top-left">
+        <div class="hud-eyebrow">
+          <span class="dot-live"></span>
+          <span id="hud-mode-label">BLUEPRINT MODE</span>
+        </div>
+        <div id="hud-title" class="hud-title">Starter Step</div>
+        <div id="hud-progress-wrap" class="progress-wrap">
+          <div class="progress-meta">
+            <span id="hud-progress-text">0 / 4 cubes filled</span>
+            <span id="hud-progress-pct">0%</span>
+          </div>
+          <div class="progress-bar">
+            <div id="hud-progress-fill" class="progress-fill"></div>
+          </div>
+        </div>
+        <div class="hud-stats-row">
+          <div class="stat-chip">
+            <span class="stat-label">BUILT</span>
+            <span id="stat-blocks" class="stat-value">0</span>
+          </div>
+          <div class="stat-chip">
+            <span class="stat-label">MASS</span>
+            <span id="stat-mass" class="stat-value">0 kg</span>
+          </div>
+          <div class="stat-chip">
+            <span class="stat-label">HEIGHT</span>
+            <span id="stat-height" class="stat-value">0</span>
+          </div>
+        </div>
+        <div class="blueprint-picker" id="blueprint-picker">
+          <button class="chip-btn" id="btn-prev-bp" title="Previous Blueprint">◀</button>
+          <span id="bp-index-label">1 / 4</span>
+          <button class="chip-btn" id="btn-next-bp" title="Next Blueprint">▶</button>
+          <button class="chip-btn chip-btn-accent" id="btn-clear-pad" title="Clear build pad">Clear</button>
+        </div>
+      </div>
+
+      <!-- Top Center: Contextual Action Prompt + Warning Banner -->
+      <div class="hud-top-center">
+        <div id="warning-banner" class="warning-banner hidden">
+          ⚠ HIGH TORQUE — PRESS <kbd>L</kbd> TO ANCHOR!
+        </div>
+        <div id="toast-banner" class="toast-banner hidden"></div>
+      </div>
+
+      <!-- Top Right: Camera / Mode / Audio quick controls -->
+      <div class="hud-panel hud-top-right">
+        <button id="btn-cam" class="icon-btn" title="Switch Camera (C)">
+          🎥 <span id="cam-label">Follow</span> <kbd>C</kbd>
+        </button>
+        <button id="btn-mode-toggle" class="icon-btn" title="Switch Blueprint / Free Build">
+          ⬡ <span id="mode-btn-label">Free Build</span>
+        </button>
+        <button id="btn-help" class="icon-btn" title="Toggle Controls (H)">
+          ? <kbd>H</kbd>
+        </button>
+        <button id="btn-mute" class="icon-btn" title="Mute / Unmute">
+          🔊
+        </button>
+        <button id="btn-restart-hud" class="icon-btn" title="Reset Robot">
+          ↺
+        </button>
+      </div>
+
+      <!-- Bottom Left: Compact Key Legend -->
+      <div id="key-legend" class="hud-panel hud-bottom-left">
+        <div class="legend-title">
+          CONTROLS <span class="legend-sub">(H to hide)</span>
+        </div>
+        <div class="legend-grid">
+          <div class="legend-item"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>Arrows</kbd> <span>Move</span></div>
+          <div class="legend-item highlight-anchor"><kbd>L</kbd> <span>Anchor Pins (Lock / Unlock)</span></div>
+          <div class="legend-item highlight-pick"><kbd>P</kbd> <span>Pick Up / Place Block</span></div>
+          <div class="legend-item"><kbd>R</kbd> <span>Rotate 90°</span> <kbd>T</kbd> <span>Tilt / Flip</span></div>
+          <div class="legend-item"><kbd>Q</kbd> / <kbd>E</kbd> <span>Lower / Raise Height</span></div>
+          <div class="legend-item"><kbd>C</kbd> <span>Camera</span> <kbd>Drag</kbd> <span>Orbit</span></div>
+        </div>
+      </div>
+
+      <!-- Bottom Center: Held Block & Context Prompt -->
+      <div class="hud-bottom-center">
+        <div id="held-card" class="hud-panel held-card hidden">
+          <div class="held-swatch" id="held-swatch"></div>
+          <div class="held-info">
+            <div id="held-name" class="held-name">Tri-Step (Stair)</div>
+            <div id="held-meta" class="held-meta">3 cubes • 420 kg • Lift Height 0</div>
+          </div>
+          <div class="held-actions">
+            <span><kbd>R</kbd> Rotate</span>
+            <span><kbd>T</kbd> Flip</span>
+            <span><kbd>Q/E</kbd> Height</span>
+            <span><kbd>P</kbd> Place</span>
+          </div>
+        </div>
+        <div id="context-pill" class="context-pill">
+          Walk near a rack block to pick it up
+        </div>
+      </div>
+
+      <!-- Bottom Right: Balance & Floor Anchor Telemetry -->
+      <div class="hud-panel hud-bottom-right">
+        <div class="anchor-status" id="anchor-status">
+          <div class="anchor-led" id="anchor-led"></div>
+          <div class="anchor-text">
+            <div class="anchor-state" id="anchor-state">UNANCHORED</div>
+            <div class="anchor-sub" id="anchor-sub">Press L to lock pins into floor holes</div>
+          </div>
+        </div>
+
+        <div class="balance-row">
+          <!-- Tilt Bubble Meter -->
+          <div class="bubble-wrap" title="Robot Tilt / Center of Mass">
+            <div class="bubble-ring bubble-ring-safe"></div>
+            <div class="bubble-ring bubble-ring-warn"></div>
+            <div class="bubble-cross-h"></div>
+            <div class="bubble-cross-v"></div>
+            <div id="bubble-dot" class="bubble-dot"></div>
+          </div>
+
+          <div class="torque-col">
+            <div class="torque-header">
+              <span>STABILITY LOAD</span>
+              <span id="torque-pct">0%</span>
+            </div>
+            <div class="torque-bar">
+              <div id="torque-fill" class="torque-fill"></div>
+            </div>
+            <div class="torque-detail">
+              <span id="torque-value">0 / 180 N·m</span>
+              <span id="tilt-angle">0.0°</span>
+            </div>
+            <div class="anchor-cap-note" id="anchor-cap-note">
+              Floor pin boosts limit ×5.2
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Start / Mission Briefing Overlay (explains controls right as the game starts) -->
+    <div id="start-overlay" class="overlay">
+      <div class="modal modal-start">
+        <div class="modal-badge">ORBITAL FABRICATION DECK 04</div>
+        <h1 class="modal-title">OPTIMUS <span class="title-accent">// ANCHOR YARD</span></h1>
+        <p class="modal-desc">
+          Pilot your humanoid robot across a perforated steel floor drilled with 1-inch grid holes.
+          Pick heavy reverse-Tetris blocks from the metal racks, rotate them, and build — but keep your
+          balance! Unanchored, heavy loads will <strong>topple you over</strong>. Lock your boot pins
+          into the floor holes to expand the rubber inserts and lift massive blocks safely.
+        </p>
+
+        <div class="mode-select">
+          <button id="select-blueprint" class="mode-card active">
+            <div class="mode-card-title">⬡ Blueprint Challenges</div>
+            <div class="mode-card-desc">Choose any rack shapes to fill 4 orbital target structures</div>
+          </button>
+          <button id="select-free" class="mode-card">
+            <div class="mode-card-title">⊞ Free Build Sandbox</div>
+            <div class="mode-card-desc">Unlimited shapes from every rack — build your own monument</div>
+          </button>
+        </div>
+
+        <div class="controls-sheet">
+          <div class="controls-sheet-title">HOW TO CONTROL YOUR ROBOT</div>
+          <div class="controls-grid">
+            <div class="ctrl-row">
+              <div class="ctrl-keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or <kbd>↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd></div>
+              <div class="ctrl-desc"><strong>Walk & Turn</strong> around the perforated deck (locked when anchored)</div>
+            </div>
+            <div class="ctrl-row ctrl-featured-green">
+              <div class="ctrl-keys"><kbd>L</kbd></div>
+              <div class="ctrl-desc"><strong>Lock / Unlock Anchor</strong> — ejects pins from boot soles & expands rubber inserts into floor holes (×5.2 stability!)</div>
+            </div>
+            <div class="ctrl-row ctrl-featured-cyan">
+              <div class="ctrl-keys"><kbd>P</kbd></div>
+              <div class="ctrl-desc"><strong>Pick Up / Place Block</strong> — grab shapes from racks or snap onto the build pad</div>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-keys"><kbd>R</kbd></div>
+              <div class="ctrl-desc"><strong>Rotate 90°</strong> horizontally around the vertical axis</div>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-keys"><kbd>T</kbd></div>
+              <div class="ctrl-desc"><strong>Tilt / Flip 90°</strong> vertically (stand stair-steps upright or lay flat)</div>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-keys"><kbd>Q</kbd> / <kbd>E</kbd></div>
+              <div class="ctrl-desc"><strong>Lower / Raise Height</strong> to clear or stack onto taller layers</div>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-keys"><kbd>C</kbd> • <kbd>Drag</kbd> • <kbd>Wheel</kbd></div>
+              <div class="ctrl-desc"><strong>Camera</strong> — switch Follow / Boot Pin Close-Up / Build View, orbit & zoom</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tip-strip">
+          <strong>PRO TIP:</strong> Walk right beside a rack, press <kbd>L</kbd> to pin into the floor holes,
+          press <kbd>P</kbd> to lift a heavy 3- or 4-cube block safely, press <kbd>L</kbd> to unlock if it's light—or
+          build directly within reach! Try <kbd>C</kbd> for the <strong>Pin Close-Up</strong> view to watch the rubber inserts expand!
+        </div>
+
+        <button id="btn-deploy" class="btn-primary">DEPLOY ROBOT</button>
+      </div>
+    </div>
+
+    <!-- Topple / Game Over Overlay -->
+    <div id="gameover-overlay" class="overlay hidden">
+      <div class="modal modal-gameover">
+        <div class="modal-badge badge-danger">STABILITY FAILURE</div>
+        <h2 class="modal-title danger-text">ROBOT TOPPLED</h2>
+        <p id="gameover-reason" class="modal-desc">
+          Excessive torque pulled the center of mass outside the unanchored boot footprint.
+        </p>
+        <div class="gameover-stats">
+          <div class="go-stat"><span id="go-blocks">0</span><small>Blocks Placed</small></div>
+          <div class="go-stat"><span id="go-mass">0 kg</span><small>Total Mass</small></div>
+          <div class="go-stat"><span id="go-peak">0%</span><small>Peak Load</small></div>
+        </div>
+        <p class="go-tip">Press <kbd>L</kbd> over the floor grid holes to lock your anchor pins before lifting heavy multi-cube shapes.</p>
+        <div class="modal-buttons">
+          <button id="btn-retry" class="btn-primary">REDEPLOY ROBOT</button>
+          <button id="btn-retry-keep" class="btn-secondary">RETRY (KEEP BUILD)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Blueprint Complete Overlay -->
+    <div id="win-overlay" class="overlay hidden">
+      <div class="modal modal-win">
+        <div class="modal-badge badge-win">STRUCTURE VERIFIED</div>
+        <h2 class="modal-title win-text">BLUEPRINT COMPLETE</h2>
+        <p id="win-subtitle" class="modal-desc">
+          Excellent balance control! Your custom shape selection completed the orbital assembly.
+        </p>
+        <div class="gameover-stats">
+          <div class="go-stat"><span id="win-blocks">0</span><small>Blocks Used</small></div>
+          <div class="go-stat"><span id="win-mass">0 kg</span><small>Total Mass</small></div>
+          <div class="go-stat"><span id="win-peak">0%</span><small>Peak Load</small></div>
+        </div>
+        <div class="modal-buttons">
+          <button id="btn-next-level" class="btn-primary">NEXT BLUEPRINT</button>
+          <button id="btn-continue-free" class="btn-secondary">KEEP BUILDING</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

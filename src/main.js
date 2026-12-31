@@ -1,0 +1,1167 @@
+import * as THREE from 'three';
+import {
+  CELL_SIZE,
+  BLUEPRINTS,
+  buildBlockMesh,
+  rotateCellsY,
+  rotateCellsX,
+  computeCellsCOM,
+} from './blocks.js';
+import { createTeslaRobot } from './robot.js';
+import { buildEnvironment, DECK_SIZE, BUILD_PAD_CENTER, BUILD_PAD_HALF } from './environment.js';
+import { sound } from './audio.js';
+
+// ---- RENDERER & SCENE ----
+const canvas = document.getElementById('game-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x030710);
+scene.fog = new THREE.FogExp2(0x050b16, 0.0125);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 220);
+
+// ---- BUILD WORLD & ROBOT ----
+const env = buildEnvironment(scene);
+const robot = createTeslaRobot();
+scene.add(robot.root);
+
+// ---- PARTICLE SYSTEM (pneumatic puffs & metallic sparks) ----
+const particles = [];
+const puffGeo = new THREE.SphereGeometry(0.055, 6, 6);
+function spawnBurst(origin, count, color, speed = 2.0, upward = 1.2, life = 0.55) {
+  for (let i = 0; i < count; i++) {
+    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 });
+    const mesh = new THREE.Mesh(puffGeo, mat);
+    mesh.position.copy(origin);
+    const angle = Math.random() * Math.PI * 2;
+    const rad = Math.random() * speed;
+    mesh.userData = {
+      vel: new THREE.Vector3(Math.cos(angle) * rad, Math.random() * upward + 0.3, Math.sin(angle) * rad),
+      life,
+      maxLife: life,
+      scale: 0.6 + Math.random() * 1.1,
+    };
+    scene.add(mesh);
+    particles.push(mesh);
+  }
+}
+
+// ---- GAME STATE ----
+const CAM_MODES = ['Follow', 'Pin Close-Up', 'Build View'];
+const UNANCHORED_LIMIT = 210; // N·m equivalent: mono safe, domino risky, 3-4 cube blocks demand anchoring!
+const ANCHOR_MULTIPLIER = 5.2; // Expanding rubber pin massively boosts stability limit
+const TOPPLE_ANGLE = 0.62; // ~35.5 degrees -> topple over!
+
+let state = 'menu'; // 'menu' | 'playing' | 'gameover' | 'win'
+let gameMode = 'blueprint'; // 'blueprint' | 'free'
+let blueprintIndex = 0;
+let camModeIndex = 0;
+
+// Camera orbit offsets controlled by user drag + scroll
+let camOrbitYaw = 0;
+let camOrbitPitch = 0;
+let camZoom = 1.0;
+let isDragging = false;
+let lastMouseX = 0;
+let lastMouseY = 0;
+let shakeAmount = 0;
+
+// Robot physics & locomotion
+const robotPos = new THREE.Vector3(0, 0, 2.2);
+let robotYaw = Math.PI; // Facing toward the build pad (-Z)
+let walkPhase = 0;
+let prevVel = new THREE.Vector3();
+let curVel = new THREE.Vector3();
+
+// Anchor state (`L` key)
+let anchored = false;
+let anchorProgress = 0; // animated 0..1
+
+// Balance / inverted-pendulum tilt state
+let tiltX = 0;
+let tiltZ = 0;
+let tiltVelX = 0;
+let tiltVelZ = 0;
+let topplePhase = 0;
+let toppleDirX = 1;
+let toppleDirZ = 0;
+let currentTorque = 0;
+let currentLimit = UNANCHORED_LIMIT;
+let peakLoadPct = 0;
+
+// Held block state (`P` pick/place, `R` rotate Y, `T` flip X, `Q`/`E` height)
+let heldBlock = null; // { type, cells, mesh, heightOffset, worldVel... }
+let ghostGroup = null;
+let ghostTarget = null; // { gridX, gridY, gridZ, worldPos, valid, supportType }
+let lastRackPromptSlot = null;
+
+// Placed blocks on the Build Pad & Blueprint hologram
+const occupiedCells = new Map(); // "x,y,z" -> placedBlockEntry
+const placedBlocks = [];
+let blueprintGroup = new THREE.Group();
+scene.add(blueprintGroup);
+let droppedBlock = null; // Tumbling block when robot topples
+
+// Input keys
+const keys = new Set();
+
+// ---- DOM REFERENCES ----
+const $ = (id) => document.getElementById(id);
+const hud = $('hud');
+const startOverlay = $('start-overlay');
+const gameoverOverlay = $('gameover-overlay');
+const winOverlay = $('win-overlay');
+const warningBanner = $('warning-banner');
+const toastBanner = $('toast-banner');
+const contextPill = $('context-pill');
+const heldCard = $('held-card');
+const heldSwatch = $('held-swatch');
+const heldName = $('held-name');
+const heldMeta = $('held-meta');
+const anchorStatus = $('anchor-status');
+const anchorStateEl = $('anchor-state');
+const anchorSubEl = $('anchor-sub');
+const bubbleDot = $('bubble-dot');
+const torquePctEl = $('torque-pct');
+const torqueFillEl = $('torque-fill');
+const torqueValEl = $('torque-value');
+const tiltAngleEl = $('tilt-angle');
+const keyLegend = $('key-legend');
+
+let toastTimer = 0;
+function showToast(msg, duration = 2.4) {
+  toastBanner.textContent = msg;
+  toastBanner.classList.remove('hidden');
+  toastTimer = duration;
+}
+
+// ---- GRID / BUILD HELPERS ----
+function cellKey(x, y, z) {
+  return `${x},${y},${z}`;
+}
+
+function gridToWorld(gx, gy, gz) {
+  return new THREE.Vector3(
+    BUILD_PAD_CENTER.x + gx * CELL_SIZE,
+    gy * CELL_SIZE,
+    BUILD_PAD_CENTER.z + gz * CELL_SIZE
+  );
+}
+
+function worldToGridXZ(wx, wz) {
+  return {
+    gx: Math.round((wx - BUILD_PAD_CENTER.x) / CELL_SIZE),
+    gz: Math.round((wz - BUILD_PAD_CENTER.z) / CELL_SIZE),
+  };
+}
+
+function isInsidePad(gx, gz) {
+  return Math.abs(gx) <= BUILD_PAD_HALF && Math.abs(gz) <= BUILD_PAD_HALF;
+}
+
+function rebuildBlueprintHologram() {
+  while (blueprintGroup.children.length > 0) {
+    blueprintGroup.remove(blueprintGroup.children[0]);
+  }
+  if (gameMode !== 'blueprint') return;
+
+  const bp = BLUEPRINTS[blueprintIndex];
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0x38e8ff,
+    transparent: true,
+    opacity: 0.14,
+    depthWrite: false,
+  });
+  const wireMat = new THREE.LineBasicMaterial({
+    color: 0x56f0ff,
+    transparent: true,
+    opacity: 0.65,
+  });
+  const geo = new THREE.BoxGeometry(CELL_SIZE * 0.94, CELL_SIZE * 0.94, CELL_SIZE * 0.94);
+  const edgeGeo = new THREE.EdgesGeometry(geo);
+
+  for (const [x, y, z] of bp.cells) {
+    if (occupiedCells.has(cellKey(x, y, z))) continue;
+    const wp = gridToWorld(x, y, z);
+    const box = new THREE.Mesh(geo, mat);
+    box.position.set(wp.x, wp.y + CELL_SIZE * 0.5, wp.z);
+    blueprintGroup.add(box);
+    const wire = new THREE.LineSegments(edgeGeo, wireMat);
+    wire.position.copy(box.position);
+    blueprintGroup.add(wire);
+  }
+}
+
+function updateStatsHUD() {
+  let totalMass = 0;
+  let maxY = 0;
+  for (const pb of placedBlocks) {
+    totalMass += pb.type.mass;
+    for (const [, cy] of pb.worldCells) {
+      if (cy + 1 > maxY) maxY = cy + 1;
+    }
+  }
+  $('stat-blocks').textContent = `${placedBlocks.length}`;
+  $('stat-mass').textContent = `${totalMass} kg`;
+  $('stat-height').textContent = `${maxY}`;
+
+  if (gameMode === 'blueprint') {
+    const bp = BLUEPRINTS[blueprintIndex];
+    let filled = 0;
+    for (const [x, y, z] of bp.cells) {
+      if (occupiedCells.has(cellKey(x, y, z))) filled++;
+    }
+    const pct = Math.round((filled / bp.cells.length) * 100);
+    $('hud-mode-label').textContent = 'BLUEPRINT CHALLENGE';
+    $('hud-title').textContent = bp.name;
+    $('hud-progress-wrap').classList.remove('hidden');
+    $('hud-progress-text').textContent = `${filled} / ${bp.cells.length} target cubes filled`;
+    $('hud-progress-pct').textContent = `${pct}%`;
+    $('hud-progress-fill').style.width = `${pct}%`;
+    $('bp-index-label').textContent = `${blueprintIndex + 1} / ${BLUEPRINTS.length}`;
+    $('blueprint-picker').classList.remove('hidden');
+    $('mode-btn-label').textContent = 'Free Build';
+
+    if (filled === bp.cells.length && state === 'playing') {
+      triggerBlueprintComplete(bp, totalMass);
+    }
+  } else {
+    $('hud-mode-label').textContent = 'FREE BUILD SANDBOX';
+    $('hud-title').textContent = 'Custom Assembly';
+    $('hud-progress-wrap').classList.add('hidden');
+    $('blueprint-picker').classList.add('hidden');
+    $('mode-btn-label').textContent = 'Blueprints';
+  }
+}
+
+function clearBuildPad() {
+  for (const pb of placedBlocks) {
+    scene.remove(pb.mesh);
+  }
+  placedBlocks.length = 0;
+  occupiedCells.clear();
+  rebuildBlueprintHologram();
+  updateStatsHUD();
+  showToast('Build pad cleared');
+}
+
+function rebuildGhost() {
+  if (ghostGroup) {
+    scene.remove(ghostGroup);
+    ghostGroup = null;
+  }
+  if (!heldBlock) return;
+  ghostGroup = buildBlockMesh(heldBlock.type, heldBlock.cells, {
+    ghost: true,
+    ghostColor: 0x2ee58d,
+    opacity: 0.36,
+  });
+  scene.add(ghostGroup);
+}
+
+function setGhostTint(colorHex) {
+  if (!ghostGroup) return;
+  ghostGroup.traverse((obj) => {
+    if (obj.material && obj.material.color) {
+      obj.material.color.setHex(colorHex);
+      if (obj.material.emissive) obj.material.emissive.setHex(colorHex);
+    }
+  });
+}
+
+/**
+ * Evaluates where the held block will snap in front of the robot on the Build Pad.
+ */
+function updateGhostPlacement() {
+  if (!heldBlock || !ghostGroup || state !== 'playing') {
+    ghostTarget = null;
+    if (ghostGroup) ghostGroup.visible = false;
+    return;
+  }
+
+  // Project forward reach point directly in front of the robot
+  const forward = new THREE.Vector3(Math.sin(robotYaw), 0, Math.cos(robotYaw));
+  const reachDist = anchored ? 2.35 : 1.75; // Anchored bracing lets you reach cleanly onto the build pad!
+  const targetWorld = robotPos.clone().addScaledVector(forward, reachDist);
+  const { gx, gz } = worldToGridXZ(targetWorld.x, targetWorld.z);
+
+  // Determine vertical layer: smart-snap onto highest occupied cell under the footprint,
+  // plus any manual height offset the player chose with Q / E.
+  let autoY = 0;
+  for (const [cx, cy, cz] of heldBlock.cells) {
+    const wx = gx + cx;
+    const wz = gz + cz;
+    if (cy === 0) {
+      // Find tallest existing cell at (wx, wz)
+      for (let ty = 8; ty >= 0; ty--) {
+        if (occupiedCells.has(cellKey(wx, ty, wz))) {
+          autoY = Math.max(autoY, ty + 1);
+          break;
+        }
+      }
+    }
+  }
+  const gy = Math.max(0, Math.min(8, autoY + heldBlock.heightOffset));
+
+  // Check pad bounds, collisions, and physical support
+  let inPad = true;
+  let collision = false;
+  let supported = false;
+  const worldCells = [];
+
+  for (const [cx, cy, cz] of heldBlock.cells) {
+    const wx = gx + cx;
+    const wy = gy + cy;
+    const wz = gz + cz;
+    worldCells.push([wx, wy, wz]);
+
+    if (!isInsidePad(wx, wz)) inPad = false;
+    if (occupiedCells.has(cellKey(wx, wy, wz))) collision = true;
+    if (wy === 0 || occupiedCells.has(cellKey(wx, wy - 1, wz))) supported = true;
+  }
+
+  const valid = inPad && !collision && supported;
+  const wp = gridToWorld(gx, gy, gz);
+  ghostGroup.visible = true;
+  ghostGroup.position.set(wp.x, wp.y, wp.z);
+
+  if (valid) {
+    setGhostTint(gy >= 2 ? 0xffae34 : 0x2ee58d);
+  } else {
+    setGhostTint(0xff4c61);
+  }
+
+  ghostTarget = { gx, gy, gz, worldPos: wp, worldCells, valid, inPad, collision, supported };
+}
+
+// ---- PICKUP / PLACE / ANCHOR / ROTATE ----
+function findNearestRackSlot(maxDist = 2.6) {
+  let best = null;
+  let bestDist = maxDist;
+  for (const slot of env.rackSlots) {
+    if (!slot.mesh) continue;
+    const leftSlotDist = Math.hypot(robotPos.x - slot.worldPos.x, robotPos.z - slot.worldPos.z);
+    const d = Math.min(leftSlotDist, Math.hypot(robotPos.x - slot.pickupPos.x, robotPos.z - slot.pickupPos.z));
+    if (d < bestDist) {
+      bestDist = d;
+      best = slot;
+    }
+  }
+  return best;
+}
+
+function findNearestPlacedBlock(maxDist = 2.55) {
+  const forward = new THREE.Vector3(Math.sin(robotYaw), 0, Math.cos(robotYaw));
+  const probe = robotPos.clone().addScaledVector(forward, 1.55);
+  let best = null;
+  let bestDist = maxDist;
+  for (const pb of placedBlocks) {
+    const d = Math.hypot(probe.x - pb.mesh.position.x, probe.z - pb.mesh.position.z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = pb;
+    }
+  }
+  return best;
+}
+
+function handleToggleAnchor() {
+  if (state !== 'playing') return;
+  anchored = !anchored;
+  if (anchored) {
+    sound.playAnchorLock();
+    // Pneumatic air burst around both boot holes!
+    const leftPos = robotPos.clone().add(new THREE.Vector3(-0.15, 0.08, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), robotYaw));
+    const rightPos = robotPos.clone().add(new THREE.Vector3(0.15, 0.08, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), robotYaw));
+    spawnBurst(leftPos, 10, 0xbfefff, 1.3, 0.45, 0.42);
+    spawnBurst(rightPos, 10, 0xbfefff, 1.3, 0.45, 0.42);
+    spawnBurst(leftPos, 5, 0x2ee58d, 0.9, 0.25, 0.35);
+    spawnBurst(rightPos, 5, 0x2ee58d, 0.9, 0.25, 0.35);
+    shakeAmount = Math.max(shakeAmount, 0.08);
+    showToast('Floor pins LOCKED — rubber inserts expanded (×5.2 stability)');
+  } else {
+    sound.playAnchorUnlock();
+    showToast('Floor pins unlocked — free to move');
+  }
+  updateAnchorHUD();
+}
+
+function handlePickupOrPlace() {
+  if (state !== 'playing') return;
+
+  if (!heldBlock) {
+    // 1. Try nearest metal rack slot
+    const slot = findNearestRackSlot(2.9);
+    if (slot) {
+      const cells = slot.type.cubes.map(([x, y, z]) => [x, y, z]);
+      const mesh = buildBlockMesh(slot.type, cells);
+      mesh.scale.setScalar(0.92);
+      robot.holdAnchor.add(mesh);
+
+      heldBlock = {
+        type: slot.type,
+        cells,
+        mesh,
+        heightOffset: 0,
+        pickedAt: performance.now(),
+      };
+
+      // Remove from rack & trigger gantry restock shortly
+      slot.rackGroup.remove(slot.mesh);
+      slot.mesh = null;
+      slot.restockTimer = 1.8;
+
+      sound.playPickup();
+      rebuildGhost();
+
+      // Immediate warning kick if unanchored & heavy!
+      if (!anchored && slot.type.mass >= 350) {
+        showToast(`⚠ ${slot.type.mass} kg is VERY heavy — press L to anchor NOW!`, 3.0);
+        tiltVelX += 0.85;
+      } else {
+        showToast(`Picked up ${slot.type.name} (${slot.type.mass} kg)`);
+      }
+      updateHeldCard();
+      return;
+    }
+
+    // 2. Otherwise allow re-picking a placed block from the Build Pad!
+    const pb = findNearestPlacedBlock(2.4);
+    if (pb) {
+      for (const [cx, cy, cz] of pb.worldCells) {
+        occupiedCells.delete(cellKey(cx, cy, cz));
+      }
+      const idx = placedBlocks.indexOf(pb);
+      if (idx !== -1) placedBlocks.splice(idx, 1);
+      scene.remove(pb.mesh);
+
+      const mesh = buildBlockMesh(pb.type, pb.cells);
+      mesh.scale.setScalar(0.92);
+      robot.holdAnchor.add(mesh);
+      heldBlock = {
+        type: pb.type,
+        cells: pb.cells,
+        mesh,
+        heightOffset: 0,
+        pickedAt: performance.now(),
+      };
+      sound.playPickup();
+      rebuildGhost();
+      rebuildBlueprintHologram();
+      updateStatsHUD();
+      updateHeldCard();
+      showToast(`Retrieved ${pb.type.name} from build`);
+      return;
+    }
+
+    sound.playError();
+    showToast('Move closer to a rack block to pick it up');
+  } else {
+    // Trying to place the held block onto the Build Pad!
+    updateGhostPlacement();
+    if (ghostTarget && ghostTarget.valid) {
+      robot.holdAnchor.remove(heldBlock.mesh);
+      const placedMesh = buildBlockMesh(heldBlock.type, heldBlock.cells);
+      placedMesh.position.copy(ghostTarget.worldPos);
+      scene.add(placedMesh);
+
+      const entry = {
+        type: heldBlock.type,
+        cells: heldBlock.cells,
+        worldCells: ghostTarget.worldCells,
+        mesh: placedMesh,
+      };
+      placedBlocks.push(entry);
+      for (const [cx, cy, cz] of ghostTarget.worldCells) {
+        occupiedCells.set(cellKey(cx, cy, cz), entry);
+      }
+
+      spawnBurst(
+        ghostTarget.worldPos.clone().add(new THREE.Vector3(0, 0.25, 0)),
+        12,
+        0xffd27a,
+        2.2,
+        1.1,
+        0.48
+      );
+      shakeAmount = Math.max(shakeAmount, 0.14);
+      sound.playPlace(heldBlock.type.mass);
+
+      // Clean up held block
+      heldBlock = null;
+      if (ghostGroup) {
+        scene.remove(ghostGroup);
+        ghostGroup = null;
+      }
+      ghostTarget = null;
+
+      rebuildBlueprintHologram();
+      updateStatsHUD();
+      updateHeldCard();
+      showToast(`Placed ${entry.type.name} (${entry.type.mass} kg)`);
+    } else if (ghostTarget && !ghostTarget.inPad) {
+      // Allow emergency drop onto the floor safely (prevents getting stuck while tipping!)
+      robot.holdAnchor.remove(heldBlock.mesh);
+      const dropPos = robotPos
+        .clone()
+        .addScaledVector(new THREE.Vector3(Math.sin(robotYaw), 0, Math.cos(robotYaw)), 1.5);
+      spawnBurst(dropPos.clone().add(new THREE.Vector3(0, 0.2, 0)), 10, 0x8cc4ff, 1.8, 0.8, 0.45);
+      sound.playPlace(heldBlock.type.mass * 0.6);
+      showToast(`Dropped ${heldBlock.type.name} safely to recover balance`);
+      heldBlock = null;
+      if (ghostGroup) {
+        scene.remove(ghostGroup);
+        ghostGroup = null;
+      }
+      ghostTarget = null;
+      updateHeldCard();
+    } else {
+      sound.playError();
+      if (ghostTarget && ghostTarget.collision) showToast('Cannot place — space is already occupied');
+      else if (ghostTarget && !ghostTarget.supported) showToast('Needs support beneath — lower with Q');
+      else showToast('Move closer to the glowing build pad');
+    }
+  }
+}
+
+function handleRotate(axis) {
+  if (!heldBlock || state !== 'playing') return;
+  heldBlock.cells = axis === 'y' ? rotateCellsY(heldBlock.cells) : rotateCellsX(heldBlock.cells);
+  robot.holdAnchor.remove(heldBlock.mesh);
+  heldBlock.mesh = buildBlockMesh(heldBlock.type, heldBlock.cells);
+  heldBlock.mesh.scale.setScalar(0.92);
+  robot.holdAnchor.add(heldBlock.mesh);
+  rebuildGhost();
+  sound.playRotate();
+}
+
+function handleHeight(delta) {
+  if (!heldBlock || state !== 'playing') return;
+  heldBlock.heightOffset = Math.max(-1, Math.min(4, heldBlock.heightOffset + delta));
+  sound.playRotate();
+  updateHeldCard();
+}
+
+function cycleCamera() {
+  camModeIndex = (camModeIndex + 1) % CAM_MODES.length;
+  $('cam-label').textContent = CAM_MODES[camModeIndex];
+  camOrbitYaw = 0;
+  camOrbitPitch = 0;
+  camZoom = 1.0;
+  showToast(`Camera: ${CAM_MODES[camModeIndex]}`);
+}
+
+function updateHeldCard() {
+  if (!heldBlock) {
+    heldCard.classList.add('hidden');
+    return;
+  }
+  heldCard.classList.remove('hidden');
+  heldSwatch.style.background = heldBlock.type.color;
+  heldName.textContent = heldBlock.type.name;
+  const n = heldBlock.type.cubes.length;
+  heldMeta.textContent = `${n} ${n === 1 ? 'cube' : 'cubes'} • ${heldBlock.type.mass} kg • Offset ${heldBlock.heightOffset >= 0 ? '+' : ''}${heldBlock.heightOffset}`;
+}
+
+function updateAnchorHUD() {
+  if (anchored) {
+    anchorStatus.classList.add('anchored');
+    anchorStateEl.textContent = 'LOCKED & ANCHORED';
+    anchorSubEl.textContent = 'Pins seated • Rubber inserts expanded • Press L to unlock';
+  } else {
+    anchorStatus.classList.remove('anchored');
+    anchorStateEl.textContent = 'UNANCHORED';
+    anchorSubEl.textContent = 'Press L to lock pins into floor holes';
+  }
+}
+
+// ---- TOPPLE / WIN / RESET ----
+function triggerTopple() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  topplePhase = 0;
+  toppleDirX = Math.abs(tiltX) > 0.05 ? Math.sign(tiltX) : 1;
+  toppleDirZ = Math.abs(tiltZ) > 0.05 ? Math.sign(tiltZ) : 0;
+  shakeAmount = 0.45;
+  sound.playTopple();
+
+  // Detach & tumble held block away dynamically!
+  if (heldBlock) {
+    const wp = new THREE.Vector3();
+    heldBlock.mesh.getWorldPosition(wp);
+    robot.holdAnchor.remove(heldBlock.mesh);
+    heldBlock.mesh.position.copy(wp);
+    scene.add(heldBlock.mesh);
+    droppedBlock = {
+      mesh: heldBlock.mesh,
+      vel: new THREE.Vector3(Math.sin(robotYaw) * 1.4, 2.2, Math.cos(robotYaw) * 1.4),
+      rotVel: new THREE.Vector3(2.8, 1.5, -2.1),
+    };
+    heldBlock = null;
+  }
+  if (ghostGroup) {
+    scene.remove(ghostGroup);
+    ghostGroup = null;
+  }
+
+  spawnBurst(robotPos.clone().add(new THREE.Vector3(0, 0.9, 0)), 24, 0xff9b42, 3.6, 2.2, 0.8);
+  warningBanner.classList.add('hidden');
+  updateHeldCard();
+
+  let totalMass = 0;
+  for (const pb of placedBlocks) totalMass += pb.type.mass;
+  $('go-blocks').textContent = `${placedBlocks.length}`;
+  $('go-mass').textContent = `${totalMass} kg`;
+  $('go-peak').textContent = `${Math.round(peakLoadPct)}%`;
+  $('gameover-reason').textContent = anchored
+    ? 'Even with floor pins locked, extreme cantilevered load exceeded maximum rubber insert grip!'
+    : 'Excessive torque pulled the center of mass outside the unanchored boot footprint. Lock your pins with L first!';
+
+  setTimeout(() => {
+    if (state === 'gameover') gameoverOverlay.classList.remove('hidden');
+  }, 850);
+}
+
+function triggerBlueprintComplete(bp, totalMass) {
+  state = 'win';
+  sound.playVictory();
+  spawnBurst(BUILD_PAD_CENTER.clone().add(new THREE.Vector3(0, 1.8, 0)), 36, 0x2ee58d, 4.2, 3.0, 1.15);
+  spawnBurst(BUILD_PAD_CENTER.clone().add(new THREE.Vector3(0, 2.0, 0)), 22, 0x38e8ff, 3.8, 3.4, 1.1);
+  $('win-subtitle').textContent = `Completed "${bp.name}"! Great anchor control and reverse-Tetris stacking.`;
+  $('win-blocks').textContent = `${placedBlocks.length}`;
+  $('win-mass').textContent = `${totalMass} kg`;
+  $('win-peak').textContent = `${Math.round(peakLoadPct)}%`;
+  setTimeout(() => {
+    if (state === 'win') winOverlay.classList.remove('hidden');
+  }, 600);
+}
+
+function resetRobot(keepBuild = false) {
+  if (droppedBlock) {
+    scene.remove(droppedBlock.mesh);
+    droppedBlock = null;
+  }
+  if (heldBlock) {
+    robot.holdAnchor.remove(heldBlock.mesh);
+    heldBlock = null;
+  }
+  if (ghostGroup) {
+    scene.remove(ghostGroup);
+    ghostGroup = null;
+  }
+  if (!keepBuild) {
+    for (const pb of placedBlocks) scene.remove(pb.mesh);
+    placedBlocks.length = 0;
+    occupiedCells.clear();
+  }
+
+  robotPos.set(0, 0, 2.2);
+  robotYaw = Math.PI;
+  prevVel.set(0, 0, 0);
+  curVel.set(0, 0, 0);
+  anchored = false;
+  anchorProgress = 0;
+  tiltX = 0;
+  tiltZ = 0;
+  tiltVelX = 0;
+  tiltVelZ = 0;
+  peakLoadPct = 0;
+  currentTorque = 0;
+  walkPhase = 0;
+
+  gameoverOverlay.classList.add('hidden');
+  winOverlay.classList.add('hidden');
+  warningBanner.classList.add('hidden');
+  updateAnchorHUD();
+  updateHeldCard();
+  rebuildBlueprintHologram();
+  updateStatsHUD();
+  state = 'playing';
+}
+
+// ---- INPUT EVENTS ----
+window.addEventListener('keydown', (e) => {
+  sound.unlock();
+  const code = e.code;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+    e.preventDefault();
+  }
+
+  if (e.repeat) return;
+  keys.add(code);
+
+  if (state === 'playing') {
+    if (code === 'KeyL') handleToggleAnchor();
+    else if (code === 'KeyP') handlePickupOrPlace();
+    else if (code === 'KeyR') handleRotate('y');
+    else if (code === 'KeyT') handleRotate('x');
+    else if (code === 'KeyQ') handleHeight(-1);
+    else if (code === 'KeyE') handleHeight(1);
+    else if (code === 'KeyC') cycleCamera();
+    else if (code === 'KeyH') keyLegend.classList.toggle('hidden');
+  }
+});
+
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+// Mouse drag orbit + scroll zoom
+canvas.addEventListener('mousedown', (e) => {
+  sound.unlock();
+  isDragging = true;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+});
+window.addEventListener('mousemove', (e) => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastMouseX;
+  const dy = e.clientY - lastMouseY;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+  camOrbitYaw -= dx * 0.0065;
+  camOrbitPitch = THREE.MathUtils.clamp(camOrbitPitch + dy * 0.005, -0.55, 0.72);
+});
+window.addEventListener('mouseup', () => (isDragging = false));
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    e.preventDefault();
+    camZoom = THREE.MathUtils.clamp(camZoom + e.deltaY * 0.0008, 0.48, 2.0);
+  },
+  { passive: false }
+);
+
+// UI buttons
+$('select-blueprint').addEventListener('click', () => {
+  gameMode = 'blueprint';
+  $('select-blueprint').classList.add('active');
+  $('select-free').classList.remove('active');
+  rebuildBlueprintHologram();
+});
+$('select-free').addEventListener('click', () => {
+  gameMode = 'free';
+  $('select-free').classList.add('active');
+  $('select-blueprint').classList.remove('active');
+  rebuildBlueprintHologram();
+});
+$('btn-deploy').addEventListener('click', () => {
+  sound.unlock();
+  startOverlay.classList.add('hidden');
+  hud.classList.remove('hidden');
+  resetRobot(false);
+  showToast('Walk to a rack with WASD / Arrows • Press L to anchor!');
+});
+$('btn-retry').addEventListener('click', () => resetRobot(false));
+$('btn-retry-keep').addEventListener('click', () => resetRobot(true));
+$('btn-next-level').addEventListener('click', () => {
+  blueprintIndex = (blueprintIndex + 1) % BLUEPRINTS.length;
+  resetRobot(false);
+});
+$('btn-continue-free').addEventListener('click', () => {
+  gameMode = 'free';
+  winOverlay.classList.add('hidden');
+  state = 'playing';
+  rebuildBlueprintHologram();
+  updateStatsHUD();
+});
+$('btn-prev-bp').addEventListener('click', () => {
+  blueprintIndex = (blueprintIndex - 1 + BLUEPRINTS.length) % BLUEPRINTS.length;
+  clearBuildPad();
+});
+$('btn-next-bp').addEventListener('click', () => {
+  blueprintIndex = (blueprintIndex + 1) % BLUEPRINTS.length;
+  clearBuildPad();
+});
+$('btn-clear-pad').addEventListener('click', clearBuildPad);
+$('btn-cam').addEventListener('click', cycleCamera);
+$('btn-mode-toggle').addEventListener('click', () => {
+  gameMode = gameMode === 'blueprint' ? 'free' : 'blueprint';
+  rebuildBlueprintHologram();
+  updateStatsHUD();
+});
+$('btn-help').addEventListener('click', () => keyLegend.classList.toggle('hidden'));
+$('btn-mute').addEventListener('click', () => {
+  const m = sound.toggleMute();
+  $('btn-mute').textContent = m ? '🔇' : '🔊';
+});
+$('btn-restart-hud').addEventListener('click', () => resetRobot(true));
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---- MAIN SIMULATION LOOP ----
+let lastTime = performance.now();
+rebuildBlueprintHologram();
+updateStatsHUD();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  const time = now * 0.001;
+
+  env.updateEnvironment(time, dt);
+
+  // Toast fade timer
+  if (toastTimer > 0) {
+    toastTimer -= dt;
+    if (toastTimer <= 0) toastBanner.classList.add('hidden');
+  }
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.userData.life -= dt;
+    if (p.userData.life <= 0) {
+      scene.remove(p);
+      p.material.dispose();
+      particles.splice(i, 1);
+      continue;
+    }
+    p.position.addScaledVector(p.userData.vel, dt);
+    p.userData.vel.y -= 2.4 * dt;
+    const t = p.userData.life / p.userData.maxLife;
+    p.material.opacity = t * 0.85;
+    p.scale.setScalar(p.userData.scale * (1.2 - t * 0.5));
+  }
+
+  // Update dropped tumbling block on topple
+  if (droppedBlock) {
+    droppedBlock.vel.y -= 9.8 * dt;
+    droppedBlock.mesh.position.addScaledVector(droppedBlock.vel, dt);
+    droppedBlock.mesh.rotation.x += droppedBlock.rotVel.x * dt;
+    droppedBlock.mesh.rotation.y += droppedBlock.rotVel.y * dt;
+    droppedBlock.mesh.rotation.z += droppedBlock.rotVel.z * dt;
+    if (droppedBlock.mesh.position.y < 0.35) {
+      droppedBlock.mesh.position.y = 0.35;
+      droppedBlock.vel.y *= -0.32;
+      droppedBlock.vel.x *= 0.72;
+      droppedBlock.vel.z *= 0.72;
+      droppedBlock.rotVel.multiplyScalar(0.75);
+    }
+  }
+
+  // Animate anchor pin deployment / retraction smoothly
+  const targetAnchor = anchored ? 1 : 0;
+  anchorProgress += (targetAnchor - anchorProgress) * Math.min(1, dt * 8.5);
+
+  if (state === 'playing') {
+    // ---- 1. LOCOMOTION (blocked while anchored!) ----
+    let inputX = 0;
+    let inputZ = 0;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) inputZ -= 1;
+    if (keys.has('KeyS') || keys.has('ArrowDown')) inputZ += 1;
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) inputX -= 1;
+    if (keys.has('KeyD') || keys.has('ArrowRight')) inputX += 1;
+
+    const inputLen = Math.hypot(inputX, inputZ);
+    const moveSpeedMax = heldBlock ? 2.65 : 3.7;
+    let desiredVx = 0;
+    let desiredVz = 0;
+
+    if (inputLen > 0) {
+      inputX /= inputLen;
+      inputZ /= inputLen;
+
+      if (!anchored) {
+        desiredVx = inputX * moveSpeedMax;
+        desiredVz = inputZ * moveSpeedMax;
+
+        // Smoothly turn robot to face travel direction
+        const targetYaw = Math.atan2(inputX, inputZ);
+        let diff = targetYaw - robotYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        robotYaw += diff * Math.min(1, dt * 9.5);
+      } else {
+        // Locked into floor holes! Pressing move rotates upper aim smoothly so you can place around yourself
+        const targetYaw = Math.atan2(inputX, inputZ);
+        let diff = targetYaw - robotYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        robotYaw += diff * Math.min(1, dt * 4.5);
+        // Subtle bracing torque feel against locked boots
+        tiltVelX += 0.08 * dt;
+      }
+    }
+
+    prevVel.copy(curVel);
+    const accelRate = anchored ? 14 : 9.0;
+    curVel.x += (desiredVx - curVel.x) * Math.min(1, dt * accelRate);
+    curVel.z += (desiredVz - curVel.z) * Math.min(1, dt * accelRate);
+
+    if (!anchored) {
+      robotPos.x += curVel.x * dt;
+      robotPos.z += curVel.z * dt;
+      robotPos.x = THREE.MathUtils.clamp(robotPos.x, -2.92, 2.92);
+      robotPos.z = THREE.MathUtils.clamp(robotPos.z, -6.2, DECK_SIZE / 2 - 1.4);
+
+      const speed = curVel.length();
+      if (speed > 0.25) {
+        walkPhase += dt * (4.4 + speed * 1.45);
+        if (Math.abs(Math.sin(walkPhase)) > 0.96) {
+          sound.playStep(Boolean(heldBlock));
+        }
+      }
+    }
+
+    // ---- 2. BALANCE & TORQUE PHYSICS (inverted pendulum!) ----
+    const accX = (curVel.x - prevVel.x) / Math.max(0.016, dt);
+    const accZ = (curVel.z - prevVel.z) / Math.max(0.016, dt);
+
+    currentLimit = UNANCHORED_LIMIT * (1 + anchorProgress * (ANCHOR_MULTIPLIER - 1));
+
+    let staticTorqueLocalX = 0; // Forward lean from holding heavy load out in front
+    let staticTorqueLocalZ = 0; // Side lean from asymmetric polyomino shape (like L-step!)
+    let blockMass = 0;
+
+    if (heldBlock) {
+      blockMass = heldBlock.type.mass;
+      const com = computeCellsCOM(heldBlock.cells);
+      const reachLever = (anchored ? 0.8 : 0.72) + Math.max(-0.25, heldBlock.heightOffset) * 0.14;
+      const heightFactor = 1.0 + Math.max(-0.18, heldBlock.heightOffset) * 0.22;
+      // Torque = weight × effective lever arm
+      staticTorqueLocalX = blockMass * reachLever * heightFactor * 0.78;
+      staticTorqueLocalZ = blockMass * com.x * 1.15;
+    }
+
+    // Add inertial sloshing torque from accelerating/stopping/turning while carrying
+    const inertiaFactor = heldBlock ? 0.12 * (blockMass / 120) : 0.04;
+    const localAccForward = accX * Math.sin(robotYaw) + accZ * Math.cos(robotYaw);
+    const localAccSide = accX * Math.cos(robotYaw) - accZ * Math.sin(robotYaw);
+    const dynTorqueX = -localAccForward * inertiaFactor * 28;
+    const dynTorqueZ = localAccSide * inertiaFactor * 28;
+
+    const totalTorqueX = staticTorqueLocalX + dynTorqueX;
+    const totalTorqueZ = staticTorqueLocalZ + dynTorqueZ;
+    currentTorque = Math.hypot(totalTorqueX, totalTorqueZ);
+
+    const loadRatio = currentTorque / Math.max(1, currentLimit);
+    peakLoadPct = Math.max(peakLoadPct, loadRatio * 100);
+
+    // Target lean angle based on torque relative to current stability limit
+    const restLeanX = THREE.MathUtils.clamp((totalTorqueX / currentLimit) * 0.36, -0.5, 0.52);
+    const restLeanZ = THREE.MathUtils.clamp((totalTorqueZ / currentLimit) * 0.36, -0.45, 0.45);
+
+    const stiffness = anchored ? 28 : 13;
+    const damping = anchored ? 6.8 : 4.2;
+
+    tiltVelX += ((restLeanX - tiltX) * stiffness - tiltVelX * damping) * dt;
+    tiltVelZ += ((restLeanZ - tiltZ) * stiffness - tiltVelZ * damping) * dt;
+
+    // When dangerously overloaded (loadRatio > 1.0), gravity relentlessly pulls you over the tipping point!
+    if (loadRatio > 0.98) {
+      const excess = Math.min(2.2, loadRatio - 0.96);
+      const dirX = Math.abs(totalTorqueX) > 0.01 ? Math.sign(totalTorqueX) : 1;
+      const dirZ = Math.abs(totalTorqueZ) > 0.01 ? Math.sign(totalTorqueZ) : 0;
+      tiltVelX += dirX * excess * 0.92 * dt;
+      tiltVelZ += dirZ * excess * 0.42 * dt;
+      // Visible strain tremor
+      tiltX += (Math.random() - 0.5) * 0.018 * excess;
+      tiltZ += (Math.random() - 0.5) * 0.018 * excess;
+      sound.playWarning(loadRatio);
+      warningBanner.classList.remove('hidden');
+      warningBanner.innerHTML = anchored
+        ? '⚠ RUBBER PIN OVERLOAD — LOWER WITH <kbd>Q</kbd> OR PLACE WITH <kbd>P</kbd>!'
+        : '⚠ UNSTABLE! PRESS <kbd>L</kbd> TO ANCHOR OR <kbd>P</kbd> TO DROP!';
+    } else if (loadRatio > 0.72) {
+      warningBanner.classList.remove('hidden');
+      warningBanner.innerHTML = anchored
+        ? '⚠ HIGH LOAD — WATCH YOUR REACH HEIGHT (<kbd>Q</kbd>)'
+        : '⚠ HEAVY LOAD — PRESS <kbd>L</kbd> TO ANCHOR PINS!';
+      if (loadRatio > 0.82) sound.playWarning(loadRatio);
+    } else {
+      warningBanner.classList.add('hidden');
+    }
+
+    tiltX += tiltVelX * dt;
+    tiltZ += tiltVelZ * dt;
+
+    const tiltMag = Math.hypot(tiltX, tiltZ);
+    if (tiltMag >= TOPPLE_ANGLE) {
+      triggerTopple();
+    }
+
+    // Update robot & subtle rack pickup glow + anchor foot alignment snap!
+    if (anchored) {
+      // Snap robot gently to the nearest crisp grid hole spacing when locked so pins look seated DEAD-CENTER in holes!
+      const holeStep = 1 / 9.2; // visual grid alignment
+      const snapX = Math.round(robotPos.x / holeStep) * holeStep;
+      const snapZ = Math.round(robotPos.z / holeStep) * holeStep;
+      robotPos.x += (snapX - robotPos.x) * Math.min(1, dt * 10);
+      robotPos.z += (snapZ - robotPos.z) * Math.min(1, dt * 10);
+    }
+    updateGhostPlacement();
+
+    const nearRack = !heldBlock ? findNearestRackSlot(2.9) : null;
+    if (nearRack !== lastRackPromptSlot) {
+      lastRackPromptSlot = nearRack;
+      for (const s of env.rackSlots) {
+        s.marker.material.opacity = s === nearRack ? 0.95 : 0.42;
+        s.marker.scale.setScalar(s === nearRack ? 1.18 : 1.0);
+      }
+    }
+
+    if (heldBlock) {
+      if (ghostTarget && ghostTarget.valid) {
+        contextPill.innerHTML = `Valid spot! Press <kbd>P</kbd> to place • <kbd>R</kbd> Rotate • <kbd>T</kbd> Flip • <kbd>Q/E</kbd> Height`;
+      } else {
+        contextPill.innerHTML = anchored
+          ? `Turn with <kbd>WASD</kbd> toward the glowing pad or press <kbd>L</kbd> to unlock & walk`
+          : `Carry to the glowing build pad • <kbd>L</kbd> Anchor if heavy • <kbd>P</kbd> Drop/Place`;
+      }
+    } else if (nearRack) {
+      const heavyTag = nearRack.type.mass >= 350 && !anchored ? ' — <strong>press L first to anchor!</strong>' : '';
+      contextPill.innerHTML = `Press <kbd>P</kbd> to pick up <strong>${nearRack.type.name}</strong> (${nearRack.type.mass} kg)${heavyTag}`;
+    } else {
+      contextPill.innerHTML = anchored
+        ? `Anchored in floor holes! Press <kbd>L</kbd> to unlock & walk to a rack`
+        : `Walk to either metal rack to choose a block (<kbd>WASD</kbd> / <kbd>Arrows</kbd>)`;
+    }
+
+    // ---- 4. UPDATE TELEMETRY HUD ----
+    const pct = Math.min(130, Math.round(loadRatio * 100));
+    torquePctEl.textContent = `${pct}%`;
+    torqueFillEl.style.width = `${Math.min(100, pct)}%`;
+    torqueValEl.textContent = `${Math.round(currentTorque)} / ${Math.round(currentLimit)} N·m`;
+    tiltAngleEl.textContent = `${(tiltMag * (180 / Math.PI)).toFixed(1)}°`;
+
+    if (loadRatio > 0.88) {
+      torqueFillEl.style.background = 'linear-gradient(90deg, #ff7a34, #ff3450)';
+      bubbleDot.style.background = '#ff4c61';
+      bubbleDot.style.boxShadow = '0 0 12px #ff4c61';
+    } else if (loadRatio > 0.62) {
+      torqueFillEl.style.background = 'linear-gradient(90deg, #2ee58d, #ffae34)';
+      bubbleDot.style.background = '#ffae34';
+      bubbleDot.style.boxShadow = '0 0 10px #ffae34';
+    } else {
+      torqueFillEl.style.background = anchored
+        ? 'linear-gradient(90deg, #2ee58d, #38e8ff)'
+        : 'linear-gradient(90deg, #38e8ff, #2ee58d)';
+      bubbleDot.style.background = anchored ? '#2ee58d' : '#38e8ff';
+      bubbleDot.style.boxShadow = anchored ? '0 0 10px #2ee58d' : '0 0 10px #38e8ff';
+    }
+
+    // Move bubble dot inside 68x68 dial
+    const maxPx = 24;
+    const bx = THREE.MathUtils.clamp((tiltZ / TOPPLE_ANGLE) * maxPx, -maxPx, maxPx);
+    const by = THREE.MathUtils.clamp((tiltX / TOPPLE_ANGLE) * maxPx, -maxPx, maxPx);
+    bubbleDot.style.transform = `translate(calc(-50% + ${bx}px), calc(-50% + ${by}px))`;
+
+    // Update articulated Tesla robot rig
+    robot.root.position.copy(robotPos);
+    robot.root.rotation.y = robotYaw;
+    robot.updatePose({
+      time,
+      moveSpeed: anchored ? 0 : curVel.length(),
+      walkPhase,
+      holding: Boolean(heldBlock),
+      holdHeightOffset: heldBlock ? heldBlock.heightOffset : 0,
+      anchorProgress,
+      tiltX,
+      tiltZ,
+      loadRatio,
+      toppled: false,
+    });
+  } else if (state === 'gameover') {
+    // Dramatic slow topple crash onto the perforated floor!
+    topplePhase = Math.min(1, topplePhase + dt * 2.1);
+    const eased = 1 - Math.pow(1 - topplePhase, 2);
+    robot.root.position.copy(robotPos);
+    robot.root.rotation.y = robotYaw;
+    robot.updatePose({
+      time,
+      moveSpeed: 0,
+      walkPhase,
+      holding: false,
+      holdHeightOffset: 0,
+      anchorProgress,
+      tiltX: toppleDirX * eased * 1.48,
+      tiltZ: toppleDirZ * eased * 0.45,
+      loadRatio: 1.2,
+      toppled: true,
+    });
+  } else {
+    // Menu / Win idle heroic breathing stance
+    robot.root.position.copy(robotPos);
+    robot.root.rotation.y = Math.PI + Math.sin(time * 0.35) * 0.14;
+    robot.updatePose({
+      time,
+      moveSpeed: 0,
+      walkPhase: 0,
+      holding: false,
+      holdHeightOffset: 0,
+      anchorProgress: state === 'menu' ? 0.5 + 0.5 * Math.sin(time * 0.9) : 1,
+      tiltX: 0,
+      tiltZ: 0,
+      loadRatio: 0,
+      toppled: false,
+    });
+  }
+
+  // ---- CAMERA RIG ----
+  let camTargetPos = new THREE.Vector3();
+  let lookAtPos = new THREE.Vector3();
+
+  if (state === 'menu') {
+    // Showcase orbit highlighting the Tesla robot, perforated 1-inch hole floor, racks, and space bay!
+    const angle = Math.sin(time * 0.18) * 0.65 + 0.52;
+    camTargetPos.set(Math.sin(angle) * 6.8, 3.05, Math.cos(angle) * 6.4 + 0.6);
+    lookAtPos.set(0, 1.15, 0.2);
+  } else {
+    const mode = CAM_MODES[camModeIndex];
+    if (mode === 'Follow') {
+      const dist = 6.9 * camZoom;
+      const yaw = camOrbitYaw;
+      const pitch = 0.42 + camOrbitPitch;
+      camTargetPos.set(
+        robotPos.x + Math.sin(yaw) * Math.cos(pitch) * dist,
+        robotPos.y + Math.sin(pitch) * dist + 1.0,
+        robotPos.z + Math.cos(yaw) * Math.cos(pitch) * dist
+      );
+      lookAtPos.set(robotPos.x, 1.25, robotPos.z - 0.6);
+    } else if (mode === 'Pin Close-Up') {
+      // Dramatic low angle straight at the robot's boots, floor holes, pins, and expanding orange rubber inserts!
+      const dist = 2.15 * camZoom;
+      const yaw = robotYaw + 0.72 + camOrbitYaw;
+      camTargetPos.set(
+        robotPos.x + Math.sin(yaw) * dist,
+        Math.max(0.28, 0.52 + camOrbitPitch * 1.1),
+        robotPos.z + Math.cos(yaw) * dist
+      );
+      lookAtPos.set(robotPos.x, 0.18, robotPos.z);
+    } else {
+      // Build Overhead view for crisp reverse-Tetris alignment
+      const dist = 9.8 * camZoom;
+      const yaw = camOrbitYaw;
+      camTargetPos.set(
+        BUILD_PAD_CENTER.x + Math.sin(yaw) * dist * 0.55,
+        7.8 * camZoom,
+        BUILD_PAD_CENTER.z + Math.cos(yaw) * dist * 0.8
+      );
+      lookAtPos.set(BUILD_PAD_CENTER.x, 0.6, BUILD_PAD_CENTER.z + 0.8);
+    }
+  }
+
+  // Apply gentle camera smoothing + micro shake on heavy impacts
+  camera.position.lerp(camTargetPos, Math.min(1, dt * 6.5));
+  if (shakeAmount > 0.002) {
+    camera.position.x += (Math.random() - 0.5) * shakeAmount;
+    camera.position.y += (Math.random() - 0.5) * shakeAmount;
+    shakeAmount = Math.max(0, shakeAmount - dt * 1.4);
+  }
+  camera.lookAt(lookAtPos);
+
+  renderer.render(scene, camera);
+}
+
+requestAnimationFrame(animate);
