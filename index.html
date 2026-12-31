@@ -2,7 +2,11 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="theme-color" content="#070b12" />
     <title>OPTIMUS // Anchor Yard</title>
     <link rel="stylesheet" href="./src/style.css" />
     <script type="importmap">
@@ -74,6 +78,9 @@
         </button>
         <button id="btn-help" class="icon-btn" title="Toggle Controls (H)">
           ? <kbd>H</kbd>
+        </button>
+        <button id="btn-touch-toggle" class="icon-btn" title="Show/Hide Touch Controls">
+          🎮
         </button>
         <button id="btn-mute" class="icon-btn" title="Mute / Unmute">
           🔊
@@ -156,6 +163,44 @@
           </div>
         </div>
       </div>
+      <!-- Mobile / Touch Controls (shown automatically on touch devices) -->
+      <div id="touch-controls" class="touch-controls">
+        <!-- Left Virtual Joystick -->
+        <div id="joy-zone" class="joy-zone" aria-label="Move Joystick">
+          <div class="joy-base">
+            <div id="joy-knob" class="joy-knob"></div>
+          </div>
+          <div class="joy-label">MOVE</div>
+        </div>
+
+        <!-- Right Thumb Action Cluster -->
+        <div class="touch-actions">
+          <div class="touch-sub-row">
+            <button id="tc-rot" class="tc-btn tc-btn-sm" type="button">
+              <span class="tc-glyph">↻</span><span class="tc-txt">ROT</span>
+            </button>
+            <button id="tc-flip" class="tc-btn tc-btn-sm" type="button">
+              <span class="tc-glyph">⇅</span><span class="tc-txt">FLIP</span>
+            </button>
+            <button id="tc-down" class="tc-btn tc-btn-sm" type="button">
+              <span class="tc-glyph">−</span><span class="tc-txt">LOW</span>
+            </button>
+            <button id="tc-up" class="tc-btn tc-btn-sm" type="button">
+              <span class="tc-glyph">+</span><span class="tc-txt">HIGH</span>
+            </button>
+          </div>
+          <div class="touch-main-row">
+            <button id="tc-anchor" class="tc-btn tc-btn-anchor" type="button">
+              <span class="tc-glyph">⚓</span>
+              <span id="tc-anchor-txt" class="tc-txt">ANCHOR</span>
+            </button>
+            <button id="tc-pick" class="tc-btn tc-btn-pick" type="button">
+              <span class="tc-glyph">⬡</span>
+              <span id="tc-pick-txt" class="tc-txt">PICK</span>
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Start / Mission Briefing Overlay (explains controls right as the game starts) -->
@@ -184,31 +229,47 @@
         <div class="controls-sheet">
           <div class="controls-sheet-title">HOW TO CONTROL YOUR ROBOT</div>
           <div class="controls-grid">
-            <div class="ctrl-row">
+            <div class="ctrl-row ctrl-touch-only">
+              <div class="ctrl-keys"><span class="touch-chip">Thumbstick</span></div>
+              <div class="ctrl-desc"><strong>Walk & Turn</strong> with the left joystick (pivots aim while anchored)</div>
+            </div>
+            <div class="ctrl-row ctrl-touch-only ctrl-featured-green">
+              <div class="ctrl-keys"><span class="touch-chip chip-green">ANCHOR</span></div>
+              <div class="ctrl-desc"><strong>Lock / Unlock Floor Pins</strong> — expands rubber inserts into floor holes (×5.2 stability!)</div>
+            </div>
+            <div class="ctrl-row ctrl-touch-only ctrl-featured-cyan">
+              <div class="ctrl-keys"><span class="touch-chip chip-cyan">PICK / PLACE</span></div>
+              <div class="ctrl-desc"><strong>Grab or Place Block</strong> • use <strong>ROT / FLIP / LOW / HIGH</strong> to orient</div>
+            </div>
+            <div class="ctrl-row ctrl-touch-only">
+              <div class="ctrl-keys"><span class="touch-chip">Drag / Pinch</span></div>
+              <div class="ctrl-desc"><strong>Orbit & Zoom</strong> camera • tap 🎥 to cycle Follow / Pin Close-Up / Build View</div>
+            </div>
+            <div class="ctrl-row ctrl-desk-only">
               <div class="ctrl-keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or <kbd>↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd></div>
               <div class="ctrl-desc"><strong>Walk & Turn</strong> around the perforated deck (locked when anchored)</div>
             </div>
-            <div class="ctrl-row ctrl-featured-green">
+            <div class="ctrl-row ctrl-desk-only ctrl-featured-green">
               <div class="ctrl-keys"><kbd>L</kbd></div>
               <div class="ctrl-desc"><strong>Lock / Unlock Anchor</strong> — ejects pins from boot soles & expands rubber inserts into floor holes (×5.2 stability!)</div>
             </div>
-            <div class="ctrl-row ctrl-featured-cyan">
+            <div class="ctrl-row ctrl-desk-only ctrl-featured-cyan">
               <div class="ctrl-keys"><kbd>P</kbd></div>
               <div class="ctrl-desc"><strong>Pick Up / Place Block</strong> — grab shapes from racks or snap onto the build pad</div>
             </div>
-            <div class="ctrl-row">
+            <div class="ctrl-row ctrl-desk-only">
               <div class="ctrl-keys"><kbd>R</kbd></div>
               <div class="ctrl-desc"><strong>Rotate 90°</strong> horizontally around the vertical axis</div>
             </div>
-            <div class="ctrl-row">
+            <div class="ctrl-row ctrl-desk-only">
               <div class="ctrl-keys"><kbd>T</kbd></div>
               <div class="ctrl-desc"><strong>Tilt / Flip 90°</strong> vertically (stand stair-steps upright or lay flat)</div>
             </div>
-            <div class="ctrl-row">
+            <div class="ctrl-row ctrl-desk-only">
               <div class="ctrl-keys"><kbd>Q</kbd> / <kbd>E</kbd></div>
               <div class="ctrl-desc"><strong>Lower / Raise Height</strong> to clear or stack onto taller layers</div>
             </div>
-            <div class="ctrl-row">
+            <div class="ctrl-row ctrl-desk-only">
               <div class="ctrl-keys"><kbd>C</kbd> • <kbd>Drag</kbd> • <kbd>Wheel</kbd></div>
               <div class="ctrl-desc"><strong>Camera</strong> — switch Follow / Boot Pin Close-Up / Build View, orbit & zoom</div>
             </div>

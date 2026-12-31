@@ -109,8 +109,19 @@ let blueprintGroup = new THREE.Group();
 scene.add(blueprintGroup);
 let droppedBlock = null; // Tumbling block when robot topples
 
-// Input keys
+// Input keys + virtual mobile joystick
 const keys = new Set();
+let joyX = 0;
+let joyZ = 0;
+let joyPointerId = null;
+let joyCenter = { x: 0, y: 0 };
+const isTouchDevice =
+  window.matchMedia('(pointer: coarse)').matches ||
+  'ontouchstart' in window ||
+  navigator.maxTouchPoints > 0;
+if (isTouchDevice) {
+  document.body.classList.add('is-touch');
+}
 
 // ---- DOM REFERENCES ----
 const $ = (id) => document.getElementById(id);
@@ -559,11 +570,19 @@ function cycleCamera() {
 }
 
 function updateHeldCard() {
+  const subRow = document.querySelector('.touch-sub-row');
+  const pickBtn = $('tc-pick');
+  const pickTxt = $('tc-pick-txt');
   if (!heldBlock) {
     heldCard.classList.add('hidden');
+    if (subRow) subRow.classList.add('dimmed');
+    if (pickBtn) pickBtn.classList.remove('ready-place');
+    if (pickTxt) pickTxt.textContent = 'PICK';
     return;
   }
   heldCard.classList.remove('hidden');
+  if (subRow) subRow.classList.remove('dimmed');
+  if (pickTxt) pickTxt.textContent = 'PLACE';
   heldSwatch.style.background = heldBlock.type.color;
   heldName.textContent = heldBlock.type.name;
   const n = heldBlock.type.cubes.length;
@@ -575,10 +594,14 @@ function updateAnchorHUD() {
     anchorStatus.classList.add('anchored');
     anchorStateEl.textContent = 'LOCKED & ANCHORED';
     anchorSubEl.textContent = 'Pins seated • Rubber inserts expanded • Press L to unlock';
+    $('tc-anchor').classList.add('active');
+    $('tc-anchor-txt').textContent = 'LOCKED';
   } else {
     anchorStatus.classList.remove('anchored');
     anchorStateEl.textContent = 'UNANCHORED';
     anchorSubEl.textContent = 'Press L to lock pins into floor holes';
+    $('tc-anchor').classList.remove('active');
+    $('tc-anchor-txt').textContent = 'ANCHOR';
   }
 }
 
@@ -675,6 +698,7 @@ function resetRobot(keepBuild = false) {
   peakLoadPct = 0;
   currentTorque = 0;
   walkPhase = 0;
+  resetJoystick();
 
   gameoverOverlay.classList.add('hidden');
   winOverlay.classList.add('hidden');
@@ -711,23 +735,66 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 
-// Mouse drag orbit + scroll zoom
-canvas.addEventListener('mousedown', (e) => {
+// Pointer-based camera orbit (mouse + 1-finger touch) & 2-finger pinch zoom
+const activeCanvasPointers = new Map();
+let lastPinchDist = null;
+
+function pointerDist(p1, p2) {
+  return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
-  isDragging = true;
-  lastMouseX = e.clientX;
-  lastMouseY = e.clientY;
+  canvas.setPointerCapture?.(e.pointerId);
+  activeCanvasPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (activeCanvasPointers.size === 1) {
+    isDragging = true;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+    lastPinchDist = null;
+  } else if (activeCanvasPointers.size === 2) {
+    const pts = [...activeCanvasPointers.values()];
+    lastPinchDist = pointerDist(pts[0], pts[1]);
+  }
 });
-window.addEventListener('mousemove', (e) => {
-  if (!isDragging) return;
-  const dx = e.clientX - lastMouseX;
-  const dy = e.clientY - lastMouseY;
-  lastMouseX = e.clientX;
-  lastMouseY = e.clientY;
-  camOrbitYaw -= dx * 0.0065;
-  camOrbitPitch = THREE.MathUtils.clamp(camOrbitPitch + dy * 0.005, -0.55, 0.72);
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!activeCanvasPointers.has(e.pointerId)) return;
+  activeCanvasPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (activeCanvasPointers.size === 2) {
+    const pts = [...activeCanvasPointers.values()];
+    const d = pointerDist(pts[0], pts[1]);
+    if (lastPinchDist !== null) {
+      const delta = (lastPinchDist - d) * 0.0045;
+      camZoom = THREE.MathUtils.clamp(camZoom + delta, 0.48, 2.0);
+    }
+    lastPinchDist = d;
+    return;
+  }
+
+  if (activeCanvasPointers.size === 1 && isDragging) {
+    const dx = e.clientX - lastMouseX;
+    const dy = e.clientY - lastMouseY;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+    camOrbitYaw -= dx * 0.0065;
+    camOrbitPitch = THREE.MathUtils.clamp(camOrbitPitch + dy * 0.005, -0.55, 0.72);
+  }
 });
-window.addEventListener('mouseup', () => (isDragging = false));
+
+function releaseCanvasPointer(e) {
+  activeCanvasPointers.delete(e.pointerId);
+  if (activeCanvasPointers.size < 2) lastPinchDist = null;
+  if (activeCanvasPointers.size === 0) isDragging = false;
+  else if (activeCanvasPointers.size === 1) {
+    const [remaining] = activeCanvasPointers.values();
+    lastMouseX = remaining.x;
+    lastMouseY = remaining.y;
+  }
+}
+canvas.addEventListener('pointerup', releaseCanvasPointer);
+canvas.addEventListener('pointercancel', releaseCanvasPointer);
 canvas.addEventListener(
   'wheel',
   (e) => {
@@ -736,6 +803,81 @@ canvas.addEventListener(
   },
   { passive: false }
 );
+
+// Virtual Joystick (smooth multi-touch analog movement!)
+const joyZone = $('joy-zone');
+const joyKnob = $('joy-knob');
+const JOY_MAX = 36;
+
+function updateJoystickFromPoint(clientX, clientY) {
+  let dx = clientX - joyCenter.x;
+  let dy = clientY - joyCenter.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > JOY_MAX) {
+    dx = (dx / dist) * JOY_MAX;
+    dy = (dy / dist) * JOY_MAX;
+  }
+  joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+  const dead = 5;
+  joyX = Math.abs(dx) < dead ? 0 : dx / JOY_MAX;
+  joyZ = Math.abs(dy) < dead ? 0 : dy / JOY_MAX;
+}
+
+function resetJoystick() {
+  joyPointerId = null;
+  joyX = 0;
+  joyZ = 0;
+  joyKnob.style.transform = 'translate(0px, 0px)';
+}
+
+joyZone.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  sound.unlock();
+  joyZone.setPointerCapture?.(e.pointerId);
+  joyPointerId = e.pointerId;
+  const rect = joyZone.getBoundingClientRect();
+  joyCenter = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  updateJoystickFromPoint(e.clientX, e.clientY);
+});
+joyZone.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== joyPointerId) return;
+  e.preventDefault();
+  updateJoystickFromPoint(e.clientX, e.clientY);
+});
+joyZone.addEventListener('pointerup', (e) => {
+  if (e.pointerId === joyPointerId) resetJoystick();
+});
+joyZone.addEventListener('pointercancel', (e) => {
+  if (e.pointerId === joyPointerId) resetJoystick();
+});
+
+// Wire touch action buttons with crisp immediate pointerdown response
+function bindTouchBtn(id, handler) {
+  const el = $(id);
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    sound.unlock();
+    handler();
+  });
+}
+bindTouchBtn('tc-anchor', handleToggleAnchor);
+bindTouchBtn('tc-pick', handlePickupOrPlace);
+bindTouchBtn('tc-rot', () => handleRotate('y'));
+bindTouchBtn('tc-flip', () => handleRotate('x'));
+bindTouchBtn('tc-down', () => handleHeight(-1));
+bindTouchBtn('tc-up', () => handleHeight(1));
+
+// Optional toggle button to preview/hide touch controls on any device
+$('btn-touch-toggle').addEventListener('click', () => {
+  if (document.body.classList.contains('is-touch')) {
+    document.body.classList.remove('is-touch');
+    document.body.classList.remove('force-touch');
+  } else {
+    document.body.classList.toggle('force-touch');
+  }
+});
 
 // UI buttons
 $('select-blueprint').addEventListener('click', () => {
@@ -755,7 +897,11 @@ $('btn-deploy').addEventListener('click', () => {
   startOverlay.classList.add('hidden');
   hud.classList.remove('hidden');
   resetRobot(false);
-  showToast('Walk to a rack with WASD / Arrows • Press L to anchor!');
+  showToast(
+    isTouchDevice
+      ? 'Use the left joystick to walk • tap ANCHOR to lock pins!'
+      : 'Walk to a rack with WASD / Arrows • Press L to anchor!'
+  );
 });
 $('btn-retry').addEventListener('click', () => resetRobot(false));
 $('btn-retry-keep').addEventListener('click', () => resetRobot(true));
@@ -855,20 +1001,21 @@ function animate(now) {
   anchorProgress += (targetAnchor - anchorProgress) * Math.min(1, dt * 8.5);
 
   if (state === 'playing') {
-    // ---- 1. LOCOMOTION (blocked while anchored!) ----
-    let inputX = 0;
-    let inputZ = 0;
+    // ---- 1. LOCOMOTION (keyboard + analog virtual joystick; blocked while anchored!) ----
+    let inputX = joyX;
+    let inputZ = joyZ;
     if (keys.has('KeyW') || keys.has('ArrowUp')) inputZ -= 1;
     if (keys.has('KeyS') || keys.has('ArrowDown')) inputZ += 1;
     if (keys.has('KeyA') || keys.has('ArrowLeft')) inputX -= 1;
     if (keys.has('KeyD') || keys.has('ArrowRight')) inputX += 1;
 
     const inputLen = Math.hypot(inputX, inputZ);
-    const moveSpeedMax = heldBlock ? 2.65 : 3.7;
+    const inputMag = Math.min(1, inputLen);
+    const moveSpeedMax = (heldBlock ? 2.65 : 3.7) * inputMag;
     let desiredVx = 0;
     let desiredVz = 0;
 
-    if (inputLen > 0) {
+    if (inputLen > 0.04) {
       inputX /= inputLen;
       inputZ /= inputLen;
 
@@ -1011,21 +1158,45 @@ function animate(now) {
       }
     }
 
+    const touchUI =
+      document.body.classList.contains('is-touch') || document.body.classList.contains('force-touch');
+    const pickBtn = $('tc-pick');
+    const pickTxt = $('tc-pick-txt');
     if (heldBlock) {
       if (ghostTarget && ghostTarget.valid) {
-        contextPill.innerHTML = `Valid spot! Press <kbd>P</kbd> to place • <kbd>R</kbd> Rotate • <kbd>T</kbd> Flip • <kbd>Q/E</kbd> Height`;
+        pickBtn.classList.add('ready-place');
+        pickTxt.textContent = 'PLACE';
+        contextPill.innerHTML = touchUI
+          ? `Valid spot! Tap <strong>PLACE</strong> • use <strong>ROT / FLIP</strong>`
+          : `Valid spot! Press <kbd>P</kbd> to place • <kbd>R</kbd> Rotate • <kbd>T</kbd> Flip • <kbd>Q/E</kbd> Height`;
       } else {
+        pickBtn.classList.remove('ready-place');
+        pickTxt.textContent = ghostTarget && !ghostTarget.inPad ? 'DROP' : 'PLACE';
         contextPill.innerHTML = anchored
-          ? `Turn with <kbd>WASD</kbd> toward the glowing pad or press <kbd>L</kbd> to unlock & walk`
-          : `Carry to the glowing build pad • <kbd>L</kbd> Anchor if heavy • <kbd>P</kbd> Drop/Place`;
+          ? touchUI
+            ? `Aim with joystick or tap <strong>LOCKED</strong> to unlock`
+            : `Turn with <kbd>WASD</kbd> toward the glowing pad or press <kbd>L</kbd> to unlock & walk`
+          : touchUI
+            ? `Move to build pad • tap <strong>ANCHOR</strong> if heavy`
+            : `Carry to the glowing build pad • <kbd>L</kbd> Anchor if heavy • <kbd>P</kbd> Drop/Place`;
       }
     } else if (nearRack) {
-      const heavyTag = nearRack.type.mass >= 350 && !anchored ? ' — <strong>press L first to anchor!</strong>' : '';
-      contextPill.innerHTML = `Press <kbd>P</kbd> to pick up <strong>${nearRack.type.name}</strong> (${nearRack.type.mass} kg)${heavyTag}`;
+      pickBtn.classList.add('ready-place');
+      pickTxt.textContent = 'PICK';
+      const heavyTag = nearRack.type.mass >= 350 && !anchored ? ' — <strong>anchor first!</strong>' : '';
+      contextPill.innerHTML = touchUI
+        ? `Tap <strong>PICK</strong>: <strong>${nearRack.type.name}</strong> (${nearRack.type.mass} kg)${heavyTag}`
+        : `Press <kbd>P</kbd> to pick up <strong>${nearRack.type.name}</strong> (${nearRack.type.mass} kg)${heavyTag}`;
     } else {
+      pickBtn.classList.remove('ready-place');
+      pickTxt.textContent = 'PICK';
       contextPill.innerHTML = anchored
-        ? `Anchored in floor holes! Press <kbd>L</kbd> to unlock & walk to a rack`
-        : `Walk to either metal rack to choose a block (<kbd>WASD</kbd> / <kbd>Arrows</kbd>)`;
+        ? touchUI
+          ? `Anchored! Tap <strong>LOCKED</strong> to unlock & walk`
+          : `Anchored in floor holes! Press <kbd>L</kbd> to unlock & walk to a rack`
+        : touchUI
+          ? `Use left joystick to walk to either metal rack`
+          : `Walk to either metal rack to choose a block (<kbd>WASD</kbd> / <kbd>Arrows</kbd>)`;
     }
 
     // ---- 4. UPDATE TELEMETRY HUD ----
