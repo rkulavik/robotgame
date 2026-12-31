@@ -80,9 +80,16 @@ let walkPhase = 0;
 let prevVel = new THREE.Vector3();
 let curVel = new THREE.Vector3();
 
-// Anchor state (`L` key)
+// Anchor state (`L` key) + Friction-Fit Slip mechanics
 let anchored = false;
 let anchorProgress = 0; // animated 0..1
+let prevRobotYaw = Math.PI;
+let frictionSlip = 0; // 0 = seated tight, 1 = friction fit blown & pin ripped out!
+let pinDiagramTimer = 0; // auto-hide countdown after locking
+let pinDiagramDismissed = false;
+let pinAnimElapsed = 0; // 0..1.4s animation progress each time lock engages
+let lastSlipScreech = 0;
+let toppleCause = 'torque'; // 'torque' | 'slip'
 
 // Balance / inverted-pendulum tilt state
 let tiltX = 0;
@@ -116,9 +123,7 @@ let joyZ = 0;
 let joyPointerId = null;
 let joyCenter = { x: 0, y: 0 };
 const isTouchDevice =
-  window.matchMedia('(pointer: coarse)').matches ||
-  'ontouchstart' in window ||
-  navigator.maxTouchPoints > 0;
+  window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(hover: hover)').matches;
 if (isTouchDevice) {
   document.body.classList.add('is-touch');
 }
@@ -145,6 +150,126 @@ const torqueFillEl = $('torque-fill');
 const torqueValEl = $('torque-value');
 const tiltAngleEl = $('tilt-angle');
 const keyLegend = $('key-legend');
+const pinDiagram = $('pin-diagram');
+const pdTitle = $('pd-title');
+const pdPinAssembly = $('pd-pin-assembly');
+const pdGrommet = $('pd-grommet');
+const pdWallLeft = $('pd-wall-left');
+const pdWallRight = $('pd-wall-right');
+const pdGripArrows = $('pd-grip-arrows');
+const pdPullArrows = $('pd-pull-arrows');
+const pdPullLabel = $('pd-pull-label');
+const pdForceVal = $('pd-force-val');
+const pdBarFill = $('pd-bar-fill');
+const pdStatusText = $('pd-status-text');
+const pdGripPct = $('pd-grip-pct');
+
+function openPinDiagram(holdSeconds = 4.2) {
+  pinDiagramDismissed = false;
+  pinDiagramTimer = holdSeconds;
+  pinAnimElapsed = 0;
+  pinDiagram.classList.remove('hidden', 'pd-warn', 'pd-slip');
+  // Force CSS entrance animation replay cleanly every time lock engages
+  pinDiagram.style.animation = 'none';
+  void pinDiagram.offsetWidth;
+  pinDiagram.style.animation = '';
+}
+
+function updatePinDiagramVisual(forceVal, maxGrip, loadRatio, dt, time) {
+  if (!pinDiagram || pinDiagram.classList.contains('hidden')) return;
+
+  if (anchored && pinAnimElapsed < 1.3) {
+    pinAnimElapsed = Math.min(1.3, pinAnimElapsed + dt);
+  }
+
+  // Phase 1 (0 -> 0.35s): boot sole + steel pin drops down into the 1" round hole
+  // Phase 2 (0.35 -> 0.85s): orange ribbed rubber grommet expands radially against steel walls!
+  // Plus live SLIP displacement upward if force exceeds friction grip!
+  const dropT = THREE.MathUtils.clamp(pinAnimElapsed / 0.38, 0, 1);
+  const dropEase = 1 - Math.pow(1 - dropT, 3);
+  const expandT = THREE.MathUtils.clamp((pinAnimElapsed - 0.32) / 0.45, 0, 1);
+  const expandEase = 1 - Math.pow(1 - expandT, 3);
+
+  const slipLiftPx = anchored ? frictionSlip * 26 : (1 - anchorProgress) * 36;
+  const baseY = -30 * (1 - dropEase) - slipLiftPx;
+  const jitterX = anchored && loadRatio > 0.78 ? Math.sin(time * 55) * Math.min(2.2, (loadRatio - 0.75) * 6) : 0;
+  pdPinAssembly.setAttribute('transform', `translate(${jitterX.toFixed(2)}, ${baseY.toFixed(2)})`);
+
+  // Exact SVG geometry expansion: relaxed ribs (12px wide, clear gap in 1" hole)
+  // swell radially to 23px wide pressing flush against left wall x=96 and right wall x=164!
+  const expandAmt = expandEase * (anchored ? 1 : anchorProgress);
+  const ribW = 12 + expandAmt * 11;
+  const ribH = 9 - expandAmt * 1.1;
+  const ribYBase = [75, 86, 97];
+  const ribs = pdGrommet.querySelectorAll('.pd-rib');
+  ribs.forEach((rib, idx) => {
+    const isLeft = idx < 3;
+    const row = idx % 3;
+    const rx = isLeft ? 119 - ribW : 141;
+    const ry = ribYBase[row] + (9 - ribH) * 0.5;
+    rib.setAttribute('x', rx.toFixed(2));
+    rib.setAttribute('y', ry.toFixed(2));
+    rib.setAttribute('width', ribW.toFixed(2));
+    rib.setAttribute('height', ribH.toFixed(2));
+  });
+
+  const pct = Math.min(140, Math.round(loadRatio * 100));
+  const isSlipping = frictionSlip > 0.08 || loadRatio >= 0.94;
+  const isWarn = !isSlipping && loadRatio >= 0.65;
+
+  // Inner hole wall glow & radial compression arrows
+  const contactColor = isSlipping ? '#ff4c61' : isWarn ? '#ffae34' : '#2ee58d';
+  const contactOpacity = expandT * (anchored ? 0.9 : 0.2);
+  pdWallLeft.setAttribute('fill', contactColor);
+  pdWallRight.setAttribute('fill', contactColor);
+  pdWallLeft.setAttribute('opacity', `${contactOpacity.toFixed(2)}`);
+  pdWallRight.setAttribute('opacity', `${contactOpacity.toFixed(2)}`);
+  pdGripArrows.setAttribute('opacity', `${(expandT * (anchored ? 1 : 0.15)).toFixed(2)}`);
+  pdGripArrows.querySelectorAll('path').forEach((p) => p.setAttribute('stroke', contactColor));
+
+  // Upward shear / pull-out arrows scale with real-time applied force!
+  const pullOpacity = anchored ? THREE.MathUtils.clamp((loadRatio - 0.18) * 1.4, 0, 1) : 0;
+  pdPullArrows.setAttribute('opacity', `${pullOpacity.toFixed(2)}`);
+  const pullShift = -Math.sin(time * (6 + loadRatio * 10)) * 2.5 - loadRatio * 4;
+  pdPullArrows.setAttribute('transform', `translate(0, ${pullShift.toFixed(2)})`);
+  pdPullArrows.querySelectorAll('path').forEach((p) => p.setAttribute('stroke', isSlipping ? '#ff4c61' : '#ffae34'));
+  pdPullLabel.setAttribute('fill', isSlipping ? '#ff6b7e' : '#ffae34');
+  pdPullLabel.textContent = isSlipping ? 'SLIP!' : `${Math.round(forceVal)} N`;
+
+  // Panel theme & live metrics
+  pinDiagram.classList.toggle('pd-warn', isWarn);
+  pinDiagram.classList.toggle('pd-slip', isSlipping);
+
+  pdForceVal.textContent = `${Math.round(forceVal)} / ${Math.round(maxGrip)} N·m`;
+  pdGripPct.textContent = `${pct}%`;
+  pdBarFill.style.width = `${Math.min(100, pct)}%`;
+
+  if (toppleCause === 'slip' && state === 'gameover') {
+    pdTitle.textContent = 'FRICTION LOST!';
+    pdStatusText.textContent = 'Grommet slipped out of hole!';
+    pdBarFill.style.background = 'linear-gradient(90deg, #ff5f40, #ff2040)';
+  } else if (isSlipping) {
+    pdTitle.textContent = 'GROMMET SLIPPING!';
+    pdStatusText.textContent = `Slip ${Math.round(frictionSlip * 100)}% — lower/slow!`;
+    pdBarFill.style.background = 'linear-gradient(90deg, #ff7a34, #ff2b4a)';
+  } else if (pinAnimElapsed < 0.36) {
+    pdTitle.textContent = 'ANCHOR ENGAGING';
+    pdStatusText.textContent = 'Driving pin into 1" hole…';
+    pdBarFill.style.background = 'linear-gradient(90deg, #38e8ff, #2ee58d)';
+  } else if (pinAnimElapsed < 0.78) {
+    pdTitle.textContent = 'EXPANDING GROMMET';
+    pdStatusText.textContent = 'Creating friction fit…';
+    pdBarFill.style.background = 'linear-gradient(90deg, #ffae34, #2ee58d)';
+  } else if (isWarn) {
+    pdTitle.textContent = 'HIGH SHEAR FORCE';
+    pdStatusText.textContent = 'Careful — near slip limit';
+    pdBarFill.style.background = 'linear-gradient(90deg, #2ee58d, #ffae34)';
+  } else {
+    pdTitle.textContent = 'FRICTION FIT LOCKED';
+    pdStatusText.textContent = 'Grip solid (×5.2 limit)';
+    pdBarFill.style.background = 'linear-gradient(90deg, #2ee58d, #38e8ff)';
+  }
+}
 
 let toastTimer = 0;
 function showToast(msg, duration = 2.4) {
@@ -387,6 +512,7 @@ function handleToggleAnchor() {
   if (state !== 'playing') return;
   anchored = !anchored;
   if (anchored) {
+    frictionSlip = 0;
     sound.playAnchorLock();
     // Pneumatic air burst around both boot holes!
     const leftPos = robotPos.clone().add(new THREE.Vector3(-0.15, 0.08, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), robotYaw));
@@ -396,8 +522,11 @@ function handleToggleAnchor() {
     spawnBurst(leftPos, 5, 0x2ee58d, 0.9, 0.25, 0.35);
     spawnBurst(rightPos, 5, 0x2ee58d, 0.9, 0.25, 0.35);
     shakeAmount = Math.max(shakeAmount, 0.08);
-    showToast('Floor pins LOCKED — rubber inserts expanded (×5.2 stability)');
+    openPinDiagram(4.5);
+    showToast('Floor pins LOCKED — rubber grommet expanded (×5.2 friction fit)');
   } else {
+    frictionSlip = 0;
+    pinDiagram.classList.add('hidden');
     sound.playAnchorUnlock();
     showToast('Floor pins unlocked — free to move');
   }
@@ -643,9 +772,12 @@ function triggerTopple() {
   $('go-blocks').textContent = `${placedBlocks.length}`;
   $('go-mass').textContent = `${totalMass} kg`;
   $('go-peak').textContent = `${Math.round(peakLoadPct)}%`;
-  $('gameover-reason').textContent = anchored
-    ? 'Even with floor pins locked, extreme cantilevered load exceeded maximum rubber insert grip!'
-    : 'Excessive torque pulled the center of mass outside the unanchored boot footprint. Lock your pins with L first!';
+  $('gameover-reason').textContent =
+    toppleCause === 'slip'
+      ? 'Friction fit FAILED! Heavy load + fast movement caused the rubber grommet to slip out of the floor hole — you fell!'
+      : anchored
+        ? 'Even with floor pins locked, extreme cantilevered load exceeded maximum rubber grommet grip!'
+        : 'Excessive torque pulled the center of mass outside the unanchored boot footprint. Lock your pins with L first!';
 
   setTimeout(() => {
     if (state === 'gameover') gameoverOverlay.classList.remove('hidden');
@@ -687,10 +819,14 @@ function resetRobot(keepBuild = false) {
 
   robotPos.set(0, 0, 2.2);
   robotYaw = Math.PI;
+  prevRobotYaw = Math.PI;
   prevVel.set(0, 0, 0);
   curVel.set(0, 0, 0);
   anchored = false;
   anchorProgress = 0;
+  frictionSlip = 0;
+  toppleCause = 'torque';
+  pinDiagram.classList.add('hidden');
   tiltX = 0;
   tiltZ = 0;
   tiltVelX = 0;
@@ -936,6 +1072,16 @@ $('btn-mute').addEventListener('click', () => {
   const m = sound.toggleMute();
   $('btn-mute').textContent = m ? '🔇' : '🔊';
 });
+$('pd-close').addEventListener('click', (e) => {
+  e.stopPropagation();
+  pinDiagramDismissed = true;
+  pinDiagram.classList.add('hidden');
+});
+pinDiagram.addEventListener('click', () => {
+  pinDiagramDismissed = true;
+  pinDiagram.classList.add('hidden');
+});
+
 $('btn-restart-hud').addEventListener('click', () => resetRobot(true));
 
 window.addEventListener('resize', () => {
@@ -1061,9 +1207,16 @@ function animate(now) {
       }
     }
 
-    // ---- 2. BALANCE & TORQUE PHYSICS (inverted pendulum!) ----
+    // ---- 2. BALANCE, TORQUE & FRICTION-FIT SLIP PHYSICS ----
     const accX = (curVel.x - prevVel.x) / Math.max(0.016, dt);
     const accZ = (curVel.z - prevVel.z) / Math.max(0.016, dt);
+
+    // Track angular swing speed (fast turning/whipping a heavy load adds huge shear force on the floor grommet!)
+    let dYaw = robotYaw - prevRobotYaw;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+    const yawSpeed = Math.abs(dYaw) / Math.max(0.016, dt);
+    prevRobotYaw = robotYaw;
 
     currentLimit = UNANCHORED_LIMIT * (1 + anchorProgress * (ANCHOR_MULTIPLIER - 1));
 
@@ -1088,12 +1241,64 @@ function animate(now) {
     const dynTorqueX = -localAccForward * inertiaFactor * 28;
     const dynTorqueZ = localAccSide * inertiaFactor * 28;
 
+    // Centrifugal + swing shear force when rotating a heavy block fast while anchored!
+    const swingShear = heldBlock ? yawSpeed * (blockMass / 120) * (38 + Math.max(0, heldBlock.heightOffset) * 14) : 0;
+
     const totalTorqueX = staticTorqueLocalX + dynTorqueX;
     const totalTorqueZ = staticTorqueLocalZ + dynTorqueZ;
-    currentTorque = Math.hypot(totalTorqueX, totalTorqueZ);
+    currentTorque = Math.hypot(totalTorqueX, totalTorqueZ) + swingShear;
 
     const loadRatio = currentTorque / Math.max(1, currentLimit);
     peakLoadPct = Math.max(peakLoadPct, loadRatio * 100);
+
+    // Friction-fit grommet slip check when anchored!
+    if (anchored) {
+      if (loadRatio > 0.88) {
+        const slipRate = Math.min(1.6, (loadRatio - 0.84) * 1.35);
+        frictionSlip = Math.min(1, frictionSlip + slipRate * dt);
+        if (time - lastSlipScreech > 0.24) {
+          lastSlipScreech = time;
+          sound.playSlipScreech();
+        }
+        // Automatically pop the cross-section diagram back up so the player sees the grommet slipping!
+        if (pinDiagram.classList.contains('hidden')) {
+          pinDiagramDismissed = false;
+          pinDiagram.classList.remove('hidden');
+          pinAnimElapsed = 1.3;
+        }
+        pinDiagramTimer = Math.max(pinDiagramTimer, 2.4);
+      } else {
+        frictionSlip = Math.max(0, frictionSlip - dt * 0.55);
+      }
+
+      // If friction fit fails completely -> pin rips out of the floor hole & robot crashes!
+      if (frictionSlip >= 1.0) {
+        toppleCause = 'slip';
+        updatePinDiagramVisual(currentTorque, currentLimit, loadRatio, dt, time);
+        anchored = false;
+        updateAnchorHUD();
+        sound.playPinPopOut();
+        spawnBurst(robotPos.clone().add(new THREE.Vector3(0, 0.14, 0)), 20, 0xff7a1a, 3.0, 2.4, 0.7);
+        triggerTopple();
+      } else if (loadRatio >= 0.65 && !pinDiagramDismissed) {
+        if (pinDiagram.classList.contains('hidden')) {
+          pinDiagram.classList.remove('hidden');
+          pinAnimElapsed = 1.3;
+        }
+        pinDiagramTimer = Math.max(pinDiagramTimer, 1.8);
+      }
+    }
+
+    // Auto-hide diagram smoothly after engage timer expires (unless force is high / slipping!)
+    if (!pinDiagram.classList.contains('hidden') && !pinDiagramDismissed) {
+      if (anchored && loadRatio < 0.65 && frictionSlip < 0.05) {
+        pinDiagramTimer -= dt;
+        if (pinDiagramTimer <= 0) {
+          pinDiagram.classList.add('hidden');
+        }
+      }
+    }
+    updatePinDiagramVisual(currentTorque, currentLimit, loadRatio, dt, time);
 
     // Target lean angle based on torque relative to current stability limit
     const restLeanX = THREE.MathUtils.clamp((totalTorqueX / currentLimit) * 0.36, -0.5, 0.52);

@@ -284,6 +284,50 @@ class SoundEngine {
       osc.stop(t + 0.68);
     });
   }
+
+  playSlipScreech() {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Brief rubber squeak/grind when grommet begins sliding in the metal hole
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(280 + Math.random() * 80, now);
+    osc.frequency.linearRampToValueAtTime(195, now + 0.14);
+    const filt = this.ctx.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.value = 820;
+    filt.Q.value = 4.2;
+    gain.gain.setValueAtTime(0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(filt).connect(gain).connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  playPinPopOut() {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Sharp metallic snap / yank out of floor hole!
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(420, now);
+    osc.frequency.exponentialRampToValueAtTime(75, now + 0.22);
+    gain.gain.setValueAtTime(0.24, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    osc.connect(gain).connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.25);
+
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this._noiseBuffer(0.18);
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.2, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+    noise.connect(nGain).connect(this.ctx.destination);
+    noise.start(now);
+  }
 }
 
 export const sound = new SoundEngine();

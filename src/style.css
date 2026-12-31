@@ -773,6 +773,12 @@ kbd {
   line-height: 1.45;
 }
 
+.modal-start .btn-primary {
+  position: sticky;
+  bottom: -1px;
+  z-index: 2;
+}
+
 .btn-primary {
   width: 100%;
   padding: 13px 20px;
@@ -892,13 +898,206 @@ body.is-touch .ctrl-desk-only {
   display: none;
 }
 
-/* ---- VIRTUAL MOBILE / TOUCH CONTROLS ---- */
-/* When touch controls are toggled on desktop too, move balance card cleanly out of the thumb zone */
-body.force-touch .hud-bottom-right {
-  top: 68px;
-  bottom: auto;
+/* ---- ANCHOR FRICTION-FIT CROSS-SECTION DIAGRAM POPUP ---- */
+.pin-diagram {
+  position: fixed;
+  left: 16px;
+  top: 215px;
+  width: 266px;
+  padding: 10px 12px 11px;
+  z-index: 22;
+  pointer-events: auto;
+  border-color: rgba(46, 229, 141, 0.55);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62), 0 0 24px rgba(46, 229, 141, 0.16);
+  transform-origin: left center;
+  animation: pdPopIn 0.24s cubic-bezier(0.2, 0.9, 0.25, 1.15);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, opacity 0.28s ease;
 }
 
+.pin-diagram.pd-warn {
+  border-color: rgba(255, 174, 52, 0.72);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62), 0 0 26px rgba(255, 174, 52, 0.28);
+}
+
+.pin-diagram.pd-slip {
+  border-color: rgba(255, 76, 97, 0.9);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.68), 0 0 32px rgba(255, 76, 97, 0.45);
+  animation: pdShake 0.12s linear infinite alternate;
+}
+
+@keyframes pdPopIn {
+  from { opacity: 0; transform: translateX(-18px) scale(0.92); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+@keyframes pdShake {
+  from { transform: translateX(-1.5px); }
+  to { transform: translateX(1.5px); }
+}
+
+.pd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.pd-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.pd-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green);
+}
+
+.pin-diagram.pd-warn .pd-dot {
+  background: var(--accent-amber);
+  box-shadow: 0 0 8px var(--accent-amber);
+}
+
+.pin-diagram.pd-slip .pd-dot {
+  background: var(--accent-red);
+  box-shadow: 0 0 10px var(--accent-red);
+}
+
+.pd-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #b7ffda;
+}
+
+.pin-diagram.pd-warn .pd-title {
+  color: #ffe0a3;
+}
+
+.pin-diagram.pd-slip .pd-title {
+  color: #ffb3be;
+}
+
+.pd-close {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #cfe0f5;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pd-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgba(16, 26, 40, 0.92), rgba(7, 12, 20, 0.95));
+  border: 1px solid rgba(130, 175, 225, 0.2);
+}
+
+.pd-pin-assembly {
+  transform-box: fill-box;
+  transform-origin: center top;
+  transition: transform 0.05s linear;
+}
+
+.pd-grommet .pd-rib {
+  transform-box: fill-box;
+  transform-origin: center center;
+}
+
+.pd-metrics {
+  margin-top: 8px;
+}
+
+.pd-force-row {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.pd-force-row span:last-child {
+  color: var(--text-main);
+  font-weight: 700;
+}
+
+.pd-bar {
+  height: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 99px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.pd-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #2ee58d, #38e8ff);
+  transition: width 0.08s linear, background 0.15s ease;
+}
+
+.pd-status-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+}
+
+.pd-status-text {
+  color: #a9f9d0;
+  font-weight: 700;
+}
+
+.pin-diagram.pd-warn .pd-status-text {
+  color: #ffd37a;
+}
+
+.pin-diagram.pd-slip .pd-status-text {
+  color: #ff99a8;
+}
+
+.pd-grip-pct {
+  color: var(--text-main);
+  font-weight: 800;
+}
+
+@media (max-width: 760px) {
+  .pin-diagram {
+    left: 50%;
+    top: calc(max(10px, env(safe-area-inset-top)) + 162px);
+    transform: translateX(-50%);
+    width: min(244px, 76vw);
+    padding: 8px 10px 9px;
+    animation: pdPopInMobile 0.22s cubic-bezier(0.2, 0.9, 0.25, 1.15);
+  }
+  .pin-diagram.pd-slip {
+    animation: pdShakeMobile 0.12s linear infinite alternate;
+  }
+  @keyframes pdPopInMobile {
+    from { opacity: 0; transform: translateX(-50%) scale(0.9); }
+    to { opacity: 1; transform: translateX(-50%) scale(1); }
+  }
+  @keyframes pdShakeMobile {
+    from { transform: translateX(calc(-50% - 1.5px)); }
+    to { transform: translateX(calc(-50% + 1.5px)); }
+  }
+}
+
+/* ---- VIRTUAL MOBILE / TOUCH CONTROLS ---- */
 .touch-controls {
   display: none;
   position: fixed;
@@ -908,14 +1107,15 @@ body.force-touch .hud-bottom-right {
 }
 
 body.is-touch .touch-controls,
-body.force-touch /* When touch controls are toggled on desktop too, move balance card cleanly out of the thumb zone */
+body.force-touch .touch-controls {
+  display: block;
+}
+
+/* When touch controls are active (mobile or desktop preview), move balance card cleanly out of the thumb zone */
+body.is-touch .hud-bottom-right,
 body.force-touch .hud-bottom-right {
   top: 68px;
   bottom: auto;
-}
-
-.touch-controls {
-  display: block;
 }
 
 body.is-touch .hud-bottom-left,

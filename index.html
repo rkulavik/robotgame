@@ -163,6 +163,117 @@
           </div>
         </div>
       </div>
+      <!-- Anchor Friction-Fit Cross-Section Diagram Popup (pops up every time Lock engages, and on high slip force!) -->
+      <div id="pin-diagram" class="hud-panel pin-diagram hidden" title="Tap/Click to close">
+        <div class="pd-header">
+          <div class="pd-title-wrap">
+            <span class="pd-dot" id="pd-dot"></span>
+            <span class="pd-title" id="pd-title">ANCHOR ENGAGING</span>
+          </div>
+          <button id="pd-close" class="pd-close" type="button" aria-label="Close diagram">×</button>
+        </div>
+
+        <svg id="pd-svg" class="pd-svg" viewBox="0 0 260 156" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <pattern id="steelHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+              <line x1="0" y1="0" x2="0" y2="8" stroke="#53657d" stroke-width="2" />
+            </pattern>
+            <linearGradient id="pinMetal" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#8b9db4" />
+              <stop offset="45%" stop-color="#edf5ff" />
+              <stop offset="100%" stop-color="#607187" />
+            </linearGradient>
+            <linearGradient id="bootGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#f2f6fb" />
+              <stop offset="70%" stop-color="#ccd6e3" />
+              <stop offset="100%" stop-color="#202630" />
+            </linearGradient>
+          </defs>
+
+          <!-- Sub-floor cavity beneath perforated steel deck -->
+          <rect x="10" y="114" width="240" height="36" fill="#070d16" rx="4" />
+          <text x="130" y="144" text-anchor="middle" fill="#5e7694" font-size="8" font-family="monospace" letter-spacing="1.2">SUB-DECK CAVITY</text>
+
+          <!-- Perforated steel floor plate cross-section (left & right of the 1-inch round hole!) -->
+          <rect x="10" y="68" width="86" height="46" fill="#2c3747" stroke="#6f87a6" stroke-width="1.2" />
+          <rect x="10" y="68" width="86" height="46" fill="url(#steelHatch)" opacity="0.55" />
+          <rect x="164" y="68" width="86" height="46" fill="#2c3747" stroke="#6f87a6" stroke-width="1.2" />
+          <rect x="164" y="68" width="86" height="46" fill="url(#steelHatch)" opacity="0.55" />
+
+          <!-- Machined hole rim bevels -->
+          <polygon points="90,68 96,68 96,74" fill="#9fb6d2" />
+          <polygon points="170,68 164,68 164,74" fill="#9fb6d2" />
+
+          <!-- Inner hole cylindrical wall highlight (turns emerald when locked, red when slipping!) -->
+          <rect id="pd-wall-left" class="pd-wall" x="94" y="72" width="4" height="42" fill="#2ee58d" opacity="0" />
+          <rect id="pd-wall-right" class="pd-wall" x="162" y="72" width="4" height="42" fill="#2ee58d" opacity="0" />
+
+          <!-- 1" Hole dimension label -->
+          <line x1="98" y1="127" x2="162" y2="127" stroke="#6f8aa8" stroke-width="1" />
+          <line x1="98" y1="123" x2="98" y2="131" stroke="#6f8aa8" stroke-width="1" />
+          <line x1="162" y1="123" x2="162" y2="131" stroke="#6f8aa8" stroke-width="1" />
+          <text x="130" y="124" text-anchor="middle" fill="#a2c1e6" font-size="7.8" font-family="monospace">1" HOLE</text>
+
+          <!-- Moving pin + rubber grommet assembly (slides down on lock, slips UP on overload!) -->
+          <g id="pd-pin-assembly" class="pd-pin-assembly">
+            <!-- Robot Boot Sole -->
+            <rect x="64" y="34" width="132" height="24" rx="5" fill="url(#bootGrad)" stroke="#9ab0cb" stroke-width="1" />
+            <rect x="66" y="54" width="128" height="7" rx="2" fill="#181e28" />
+            <text x="130" y="47" text-anchor="middle" fill="#1a2433" font-size="8.5" font-weight="bold" font-family="monospace">BOOT SOLE</text>
+
+            <!-- Titanium Anchor Pin Shaft -->
+            <rect x="119" y="58" width="22" height="58" rx="3" fill="url(#pinMetal)" stroke="#48596e" stroke-width="1" />
+            <!-- Pin lower cap / expander nut -->
+            <rect x="112" y="109" width="36" height="8" rx="2" fill="#8da2bd" stroke="#3c4b5e" stroke-width="1" />
+
+            <!-- Expanding Ribbed Orange Rubber Grommet (left & right halves around pin) -->
+            <g id="pd-grommet" class="pd-grommet">
+              <!-- Left ribs (x=107..119 relaxed -> expands left to x=96 steel wall!) -->
+              <rect class="pd-rib" x="107" y="75" width="12" height="9" rx="4" fill="#ff7a1a" stroke="#ffb36b" stroke-width="1" />
+              <rect class="pd-rib" x="107" y="86" width="12" height="9" rx="4" fill="#f06608" stroke="#ffb36b" stroke-width="1" />
+              <rect class="pd-rib" x="107" y="97" width="12" height="9" rx="4" fill="#ff7a1a" stroke="#ffb36b" stroke-width="1" />
+              <!-- Right ribs (x=141..153 relaxed -> expands right to x=164 steel wall!) -->
+              <rect class="pd-rib" x="141" y="75" width="12" height="9" rx="4" fill="#ff7a1a" stroke="#ffb36b" stroke-width="1" />
+              <rect class="pd-rib" x="141" y="86" width="12" height="9" rx="4" fill="#f06608" stroke="#ffb36b" stroke-width="1" />
+              <rect class="pd-rib" x="141" y="97" width="12" height="9" rx="4" fill="#ff7a1a" stroke="#ffb36b" stroke-width="1" />
+            </g>
+          </g>
+
+          <!-- Outward radial compression arrows (friction fit!) -->
+          <g id="pd-grip-arrows" class="pd-grip-arrows">
+            <path d="M114,90 L98,90 M103,86 L98,90 L103,94" stroke="#2ee58d" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M146,90 L162,90 M157,86 L162,90 L157,94" stroke="#2ee58d" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+          </g>
+
+          <!-- Upward Shear / Pull-Out Force Arrows (grow & turn red as force rises!) -->
+          <g id="pd-pull-arrows" class="pd-pull-arrows" opacity="0">
+            <path d="M130,32 L130,12 M124,18 L130,12 L136,18" stroke="#ffae34" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+            <text id="pd-pull-label" x="142" y="23" text-anchor="start" fill="#ffcf70" font-size="9.5" font-weight="bold" font-family="monospace">PULL</text>
+          </g>
+
+          <!-- Side Labels -->
+          <text x="16" y="85" fill="#b4cce8" font-size="7.5" font-family="monospace">STEEL</text>
+          <text x="16" y="95" fill="#b4cce8" font-size="7.5" font-family="monospace">DECK</text>
+          <text x="244" y="85" text-anchor="end" fill="#ffaa66" font-size="7.5" font-family="monospace">RUBBER</text>
+          <text x="244" y="95" text-anchor="end" fill="#ffaa66" font-size="7.5" font-family="monospace">GROMMET</text>
+        </svg>
+
+        <!-- Live Friction-Fit Force Readout -->
+        <div class="pd-metrics">
+          <div class="pd-force-row">
+            <span>FRICTION FORCE</span>
+            <span id="pd-force-val">0 / 1092 N·m</span>
+          </div>
+          <div class="pd-bar">
+            <div id="pd-bar-fill" class="pd-bar-fill"></div>
+          </div>
+          <div class="pd-status-row">
+            <span id="pd-status-text" class="pd-status-text">Seating pin into hole…</span>
+            <span id="pd-grip-pct" class="pd-grip-pct">0%</span>
+          </div>
+        </div>
+      </div>
+
       <!-- Mobile / Touch Controls (shown automatically on touch devices) -->
       <div id="touch-controls" class="touch-controls">
         <!-- Left Virtual Joystick -->
