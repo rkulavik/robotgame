@@ -124,6 +124,118 @@ export const BLOCK_TYPES = [
 
 export const BLOCK_MAP = Object.fromEntries(BLOCK_TYPES.map((b) => [b.id, b]));
 
+/**
+ * Heavy orbital tools attached to the perforated walls & hanging from the ceiling!
+ */
+export const TOOL_TYPES = [
+  {
+    id: 'wrench',
+    name: 'Torque Wrench',
+    mass: 45,
+    color: '#38e8ff',
+    accent: '#a8f6ff',
+    isTool: true,
+    cubes: [[0, 0, 0]],
+  },
+  {
+    id: 'welder',
+    name: 'Plasma Welder',
+    mass: 65,
+    color: '#ff9d2e',
+    accent: '#ffd999',
+    isTool: true,
+    cubes: [[0, 0, 0]],
+  },
+  {
+    id: 'drill',
+    name: 'Mag-Driver Drill',
+    mass: 85,
+    color: '#a87dff',
+    accent: '#dfccff',
+    isTool: true,
+    cubes: [[0, 0, 0]],
+  },
+  {
+    id: 'spreader',
+    name: 'Hydraulic Spreader',
+    mass: 110,
+    color: '#2ee58d',
+    accent: '#a9ffda',
+    isTool: true,
+    cubes: [[0, 0, 0]],
+  },
+];
+
+export function buildToolMesh(tool) {
+  const g = new THREE.Group();
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0xb8c7d8, metalness: 0.88, roughness: 0.22 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e2632, metalness: 0.65, roughness: 0.38 });
+  const accentMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(tool.color),
+    emissive: new THREE.Color(tool.color),
+    emissiveIntensity: 0.45,
+    metalness: 0.45,
+    roughness: 0.28,
+  });
+
+  if (tool.id === 'wrench') {
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.72, 0.06), metalMat);
+    shaft.position.y = 0.36;
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.135, 0.26, 0.085), accentMat);
+    grip.position.y = 0.16;
+    const head = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.08, 12), metalMat);
+    head.rotation.x = Math.PI / 2;
+    head.position.y = 0.74;
+    const notch = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.14, 0.1), darkMat);
+    notch.position.y = 0.82;
+    g.add(shaft, grip, head, notch);
+  } else if (tool.id === 'welder') {
+    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.44, 0.22), accentMat);
+    pack.position.y = 0.26;
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.08, 0.24), darkMat);
+    band.position.y = 0.26;
+    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.075, 0.32, 12), metalMat);
+    nozzle.position.set(0.24, 0.42, 0.08);
+    nozzle.rotation.z = -0.5;
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), new THREE.MeshBasicMaterial({ color: 0xffe488 }));
+    tip.position.set(0.33, 0.56, 0.08);
+    g.add(pack, band, nozzle, tip);
+  } else if (tool.id === 'drill') {
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.14, 0.48, 14), accentMat);
+    body.rotation.z = Math.PI / 2;
+    body.position.set(0, 0.38, 0);
+    const chuck = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.28, 12), metalMat);
+    chuck.rotation.z = -Math.PI / 2;
+    chuck.position.set(0.36, 0.38, 0);
+    const handle = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.32, 0.1), darkMat);
+    handle.position.set(-0.08, 0.18, 0);
+    const battery = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.11, 0.16), darkMat);
+    battery.position.set(-0.08, 0.06, 0);
+    g.add(body, chuck, handle, battery);
+  } else {
+    // Hydraulic Spreader
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.42, 14), accentMat);
+    core.position.y = 0.26;
+    const armL = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.44, 0.08), metalMat);
+    armL.position.set(-0.15, 0.58, 0);
+    armL.rotation.z = 0.32;
+    const armR = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.44, 0.08), metalMat);
+    armR.position.set(0.15, 0.58, 0);
+    armR.rotation.z = -0.32;
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.028, 8, 18), darkMat);
+    handle.position.set(0, 0.16, 0.14);
+    g.add(core, armL, armR, handle);
+  }
+
+  g.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+    }
+  });
+  return g;
+}
+
 // Shared texture/material cache per block type
 const materialCache = new Map();
 const cubeGeo = new THREE.BoxGeometry(CELL_SIZE * 0.965, CELL_SIZE * 0.965, CELL_SIZE * 0.965);

@@ -5,7 +5,7 @@ import {
   createGrateTexture,
   createSpaceBackdropTexture,
 } from './textures.js';
-import { BLOCK_TYPES, CELL_SIZE, buildBlockMesh } from './blocks.js';
+import { BLOCK_TYPES, TOOL_TYPES, CELL_SIZE, buildBlockMesh, buildToolMesh } from './blocks.js';
 
 export const DECK_SIZE = 18; // Playable perforated metal floor size (18m x 18m)
 export const BUILD_PAD_CENTER = new THREE.Vector3(0, 0, -2.55); // Center of the assembly pad
@@ -581,6 +581,63 @@ export function buildEnvironment(scene) {
   addMountedBlock('z4', 'ceiling', new THREE.Vector3(0.0, CEILING_Y - 0.02, 0.2), [Math.PI, 0, 0], new THREE.Vector3(0, -0.45, 0));
   addMountedBlock('sq4', 'ceiling', new THREE.Vector3(3.9, CEILING_Y - 0.02, 0.6), [Math.PI, 0, 0], new THREE.Vector3(0, -0.45, 0));
 
+  // ---- HEAVY TOOLS ATTACHED TO WALLS & HANGING FROM CEILING ----
+  function addMountedTool(toolId, surf, pos, rotEuler, normalOffset) {
+    const tool = TOOL_TYPES.find((t) => t.id === toolId);
+    const holder = new THREE.Group();
+    holder.position.copy(pos);
+    holder.rotation.set(rotEuler[0], rotEuler[1], rotEuler[2]);
+    scene.add(holder);
+
+    const plate = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.5, 0.07, 16), bracketMat);
+    plate.position.set(0, 0.035, 0);
+    holder.add(plate);
+
+    const marker = new THREE.Mesh(
+      new THREE.RingGeometry(0.48, 0.58, 24),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(tool.color),
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+      })
+    );
+    marker.rotation.x = -Math.PI / 2;
+    marker.position.set(0, 0.085, 0);
+    holder.add(marker);
+
+    const mesh = buildToolMesh(tool);
+    mesh.position.set(0, 0.14, 0);
+    holder.add(mesh);
+
+    const worldPos = new THREE.Vector3();
+    holder.getWorldPosition(worldPos);
+    const pickupPos = worldPos.clone().add(normalOffset);
+
+    rackSlots.push({
+      type: tool,
+      isTool: true,
+      surface: surf,
+      rackGroup: holder,
+      localPos: new THREE.Vector3(0, 0.14, 0),
+      worldPos,
+      facingSign: 0,
+      pickupPos,
+      mesh,
+      marker,
+      restockTimer: 0,
+      restockDuration: 12.0,
+    });
+  }
+
+  // West Wall tool: Torque Wrench (45 kg)
+  addMountedTool('wrench', 'wall-left', new THREE.Vector3(-WALL_X + 0.02, 2.2, 2.3), [0, 0, -Math.PI / 2], new THREE.Vector3(0.4, 0, 0));
+  // East Wall tool: Plasma Welder (65 kg)
+  addMountedTool('welder', 'wall-right', new THREE.Vector3(WALL_X - 0.02, 2.2, 2.3), [0, 0, Math.PI / 2], new THREE.Vector3(-0.4, 0, 0));
+  // Ceiling hanging tools: Mag-Driver Drill (85 kg) & Hydraulic Spreader (110 kg)
+  addMountedTool('drill', 'ceiling', new THREE.Vector3(-2.1, CEILING_Y - 0.02, -1.6), [Math.PI, 0, 0], new THREE.Vector3(0, -0.45, 0));
+  addMountedTool('spreader', 'ceiling', new THREE.Vector3(2.1, CEILING_Y - 0.02, -1.6), [Math.PI, 0, 0], new THREE.Vector3(0, -0.45, 0));
+
   // Sync world positions once added to scene
   scene.updateMatrixWorld(true);
   for (const slot of rackSlots) {
@@ -601,10 +658,10 @@ export function buildEnvironment(scene) {
       if (slot.restockTimer > 0) {
         slot.restockTimer -= dt;
         if (slot.restockTimer <= 0) {
-          const fresh = buildBlockMesh(slot.type, slot.type.cubes);
+          const fresh = slot.isTool ? buildToolMesh(slot.type) : buildBlockMesh(slot.type, slot.type.cubes);
           fresh.position.copy(slot.localPos);
           fresh.position.y = slot.surface === 'floor' ? 2.6 : 0.85; // Drops smoothly onto dock mount!
-          fresh.scale.setScalar(slot.surface === 'floor' ? 0.84 : 0.76);
+          fresh.scale.setScalar(slot.isTool ? 1.0 : slot.surface === 'floor' ? 0.84 : 0.76);
           slot.rackGroup.add(fresh);
           slot.mesh = fresh;
         }

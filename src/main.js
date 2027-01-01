@@ -3,6 +3,7 @@ import {
   CELL_SIZE,
   BLUEPRINTS,
   buildBlockMesh,
+  buildToolMesh,
   rotateCellsY,
   rotateCellsX,
   computeCellsCOM,
@@ -72,7 +73,8 @@ const TOPPLE_ANGLE = 0.62; // ~35.5 degrees -> topple over!
 const MU_RUBBER_STEEL = 1.05; // Static coefficient of friction of expanded elastomer grommet inside 1" steel hole
 const NORMAL_CLAMP_FORCE = 1040; // Radial clamping force (N) produced by expanding rubber grommet
 const MAX_GROMMET_GRIP = MU_RUBBER_STEEL * NORMAL_CLAMP_FORCE; // 1092 N static friction capacity!
-const ROBOT_WEIGHT_N = 320; // Robot weight force under station gravity (N)
+const ROBOT_MASS_KG = 75; // Tesla Optimus-style humanoid robot body mass (kg)
+const collectedTools = new Set(); // Wall & ceiling tool IDs safely brought back & secured!
 
 let surface = 'floor'; // 'floor' | 'wall-left' | 'wall-right' | 'ceiling'
 let surfaceNormal = new THREE.Vector3(0, 1, 0);
@@ -176,6 +178,7 @@ const pdTitle = $('pd-title');
 const pdSurfaceBadge = $('pd-surface-badge');
 const pdSceneRot = $('pd-scene-rot');
 const pdMuText = $('pd-mu-text');
+const pdMassRow = $('pd-mass-row');
 const pdForceLabel = $('pd-force-label');
 const surfaceChip = $('surface-chip');
 const pdPinAssembly = $('pd-pin-assembly');
@@ -266,7 +269,12 @@ function updatePinDiagramVisual(forceVal, maxGrip, loadRatio, dt, time) {
   pinDiagram.classList.toggle('pd-warn', isWarn);
   pinDiagram.classList.toggle('pd-slip', isSlipping);
 
-  pdForceVal.textContent = `${Math.round(forceVal)} / ${Math.round(maxGrip)} N·m`;
+  pdForceVal.textContent = `${Math.round(forceVal)} / ${Math.round(maxGrip)} N`;
+  const itemMass = heldBlock ? heldBlock.type.mass : 0;
+  const totalMass = ROBOT_MASS_KG + itemMass;
+  if (pdMassRow) {
+    pdMassRow.innerHTML = `TOTAL MASS: <strong>${totalMass} kg</strong> (Robot ${ROBOT_MASS_KG} + Item ${itemMass})`;
+  }
   pdGripPct.textContent = `${pct}%`;
   pdBarFill.style.width = `${Math.min(100, pct)}%`;
 
@@ -379,7 +387,8 @@ function updateStatsHUD() {
   }
   $('stat-blocks').textContent = `${placedBlocks.length}`;
   $('stat-mass').textContent = `${totalMass} kg`;
-  $('stat-height').textContent = `${maxY}`;
+  const toolsEl = $('stat-tools');
+  if (toolsEl) toolsEl.textContent = `${collectedTools.size} / 4`;
 
   if (gameMode === 'blueprint') {
     const bp = BLUEPRINTS[blueprintIndex];
@@ -449,7 +458,7 @@ function setGhostTint(colorHex) {
  * Evaluates where the held block will snap in front of the robot on the Build Pad.
  */
 function updateGhostPlacement() {
-  if (!heldBlock || !ghostGroup || state !== 'playing' || surface !== 'floor') {
+  if (!heldBlock || heldBlock.isTool || !ghostGroup || state !== 'playing' || surface !== 'floor') {
     ghostTarget = null;
     if (ghostGroup) ghostGroup.visible = false;
     return;
@@ -766,16 +775,17 @@ function handlePickupOrPlace() {
   if (state !== 'playing') return;
 
   if (!heldBlock) {
-    // 1. Try nearest metal rack slot
-    const slot = findNearestRackSlot(2.9);
+    // 1. Try nearest metal rack slot or wall/ceiling mounted block/tool
+    const slot = findNearestRackSlot(2.6);
     if (slot) {
       const cells = slot.type.cubes.map(([x, y, z]) => [x, y, z]);
-      const mesh = buildBlockMesh(slot.type, cells);
-      mesh.scale.setScalar(0.92);
+      const mesh = slot.isTool ? buildToolMesh(slot.type) : buildBlockMesh(slot.type, cells);
+      mesh.scale.setScalar(slot.isTool ? 0.92 : 0.92);
       robot.holdAnchor.add(mesh);
 
       heldBlock = {
         type: slot.type,
+        isTool: Boolean(slot.isTool),
         cells,
         mesh,
         heightOffset: 0,
@@ -788,11 +798,13 @@ function handlePickupOrPlace() {
       slot.restockTimer = slot.restockDuration || 1.8;
 
       sound.playPickup();
-      rebuildGhost();
+      if (!slot.isTool) rebuildGhost();
 
       // Immediate warning kick if unanchored & heavy!
-      if (slot.surface === 'ceiling') {
-        showToast(`Overhead collect! ${slot.type.name} (${slot.type.mass} kg) — crawl slowly!`, 3.2);
+      if (slot.isTool) {
+        showToast(`Tool grabbed! ${slot.type.name} (${slot.type.mass} kg) — bring to floor & press P to secure!`, 3.4);
+      } else if (slot.surface === 'ceiling') {
+        showToast(`Overhead collect! ${slot.type.name} (${slot.type.mass} kg) — move slowly!`, 3.2);
       } else if (slot.surface !== 'floor') {
         showToast(`Wall collect! ${slot.type.name} (${slot.type.mass} kg) — watch wall shear!`, 3.2);
       } else if (!anchored && slot.type.mass >= 350) {
@@ -836,6 +848,27 @@ function handlePickupOrPlace() {
 
     sound.playError();
     showToast('Move closer to a rack block to pick it up');
+  } else if (heldBlock.isTool) {
+    // Banking a wall/ceiling tool back down on the Floor Deck!
+    if (surface === 'floor') {
+      const isNew = !collectedTools.has(heldBlock.type.id);
+      collectedTools.add(heldBlock.type.id);
+      robot.holdAnchor.remove(heldBlock.mesh);
+      spawnBurst(robotPos.clone().add(new THREE.Vector3(0, 0.8, 0)), 18, 0x2ee58d, 2.4, 1.8, 0.65);
+      sound.playVictory();
+      showToast(
+        isNew
+          ? `Tool secured! ${heldBlock.type.name} (${collectedTools.size} / 4)`
+          : `Returned ${heldBlock.type.name} to deck bay`,
+        3.0
+      );
+      heldBlock = null;
+      updateStatsHUD();
+      updateHeldCard();
+    } else {
+      sound.playError();
+      showToast(`Bring ${heldBlock.type.name} down to the FLOOR deck to secure it!`);
+    }
   } else {
     // Trying to place the held block onto the Build Pad!
     updateGhostPlacement();
@@ -905,7 +938,7 @@ function handlePickupOrPlace() {
 }
 
 function handleRotate(axis) {
-  if (!heldBlock || state !== 'playing') return;
+  if (!heldBlock || heldBlock.isTool || state !== 'playing') return;
   heldBlock.cells = axis === 'y' ? rotateCellsY(heldBlock.cells) : rotateCellsX(heldBlock.cells);
   robot.holdAnchor.remove(heldBlock.mesh);
   heldBlock.mesh = buildBlockMesh(heldBlock.type, heldBlock.cells);
@@ -947,15 +980,19 @@ function updateHeldCard() {
   if (pickTxt) pickTxt.textContent = 'PLACE';
   heldSwatch.style.background = heldBlock.type.color;
   heldName.textContent = heldBlock.type.name;
-  const n = heldBlock.type.cubes.length;
-  heldMeta.textContent = `${n} ${n === 1 ? 'cube' : 'cubes'} • ${heldBlock.type.mass} kg • Offset ${heldBlock.heightOffset >= 0 ? '+' : ''}${heldBlock.heightOffset}`;
+  if (heldBlock.isTool) {
+    heldMeta.textContent = `TOOL • ${heldBlock.type.mass} kg • Total ${ROBOT_MASS_KG + heldBlock.type.mass} kg • Return to Floor`;
+  } else {
+    const n = heldBlock.type.cubes.length;
+    heldMeta.textContent = `${n} ${n === 1 ? 'cube' : 'cubes'} • ${heldBlock.type.mass} kg • Total ${ROBOT_MASS_KG + heldBlock.type.mass} kg`;
+  }
 }
 
 function updateAnchorHUD() {
   if (anchored) {
     anchorStatus.classList.add('anchored');
     anchorStateEl.textContent = 'LOCKED & ANCHORED';
-    anchorSubEl.textContent = `${getSurfaceLabel(surface)} • μ=${MU_RUBBER_STEEL.toFixed(2)} • Press L to unlock`;
+    anchorSubEl.textContent = `${getSurfaceLabel(surface)} • μ=${MU_RUBBER_STEEL.toFixed(2)} • Slow walk OK`;
     $('tc-anchor').classList.add('active');
     $('tc-anchor-txt').textContent = 'LOCKED';
   } else {
@@ -1404,7 +1441,14 @@ function animate(now) {
     const inputLen = Math.hypot(inputX, inputZ);
     const inputMag = Math.min(1, inputLen);
     const isClimbing = surface !== 'floor';
-    const moveSpeedMax = (isClimbing ? (heldBlock ? 1.55 : 2.15) : heldBlock ? 2.65 : 3.7) * inputMag;
+    // Moving while LOCKED (L) is now allowed on ALL surfaces — you MUST move slowly to avoid slipping!
+    const moveSpeedMax = (
+      isClimbing
+        ? (heldBlock ? 1.35 : 1.95)
+        : anchored
+          ? (heldBlock ? 1.05 : 1.35)
+          : (heldBlock ? 2.65 : 3.7)
+    ) * inputMag;
     let desiredVx = 0;
     let desiredVz = 0;
     let desiredVy = 0;
@@ -1414,22 +1458,13 @@ function animate(now) {
       inputZ /= inputLen;
 
       if (surface === 'floor') {
-        if (!anchored) {
-          desiredVx = inputX * moveSpeedMax;
-          desiredVz = inputZ * moveSpeedMax;
-          const targetYaw = Math.atan2(inputX, inputZ);
-          let diff = targetYaw - robotYaw;
-          while (diff > Math.PI) diff -= Math.PI * 2;
-          while (diff < -Math.PI) diff += Math.PI * 2;
-          robotYaw += diff * Math.min(1, dt * 9.5);
-        } else {
-          const targetYaw = Math.atan2(inputX, inputZ);
-          let diff = targetYaw - robotYaw;
-          while (diff > Math.PI) diff -= Math.PI * 2;
-          while (diff < -Math.PI) diff += Math.PI * 2;
-          robotYaw += diff * Math.min(1, dt * 4.5);
-          tiltVelX += 0.08 * dt;
-        }
+        desiredVx = inputX * moveSpeedMax;
+        desiredVz = inputZ * moveSpeedMax;
+        const targetYaw = Math.atan2(inputX, inputZ);
+        let diff = targetYaw - robotYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        robotYaw += diff * Math.min(1, dt * (anchored ? 5.2 : 9.5));
       } else if (surface === 'wall-left' || surface === 'wall-right') {
         // Crawling vertically on the perforated wall (W = climb UP, S = climb DOWN, A/D = sidestep Z)
         desiredVy = -inputZ * moveSpeedMax;
@@ -1457,7 +1492,7 @@ function animate(now) {
     curVel.y += (desiredVy - curVel.y) * Math.min(1, dt * accelRate);
     curVel.z += (desiredVz - curVel.z) * Math.min(1, dt * accelRate);
 
-    if (surface === 'floor' && !anchored) {
+    if (surface === 'floor') {
       const nextX = THREE.MathUtils.clamp(robotPos.x + curVel.x * dt, -WALL_X + 0.55, WALL_X - 0.55);
       const nextZ = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.4, CLIMB_Z_MAX - 0.4);
 
@@ -1467,10 +1502,10 @@ function animate(now) {
       if (!hitsRack(robotPos.x, nextZ)) robotPos.z = nextZ;
 
       const speed = Math.hypot(curVel.x, curVel.z);
-      if (speed > 0.25) {
-        walkPhase += dt * (4.4 + speed * 1.45);
+      if (speed > 0.2) {
+        walkPhase += dt * (4.0 + speed * 1.45);
         if (Math.abs(Math.sin(walkPhase)) > 0.96) {
-          sound.playStep(Boolean(heldBlock));
+          sound.playStep(Boolean(heldBlock) || anchored);
         }
       }
     } else if (surface === 'wall-left' || surface === 'wall-right') {
@@ -1529,27 +1564,31 @@ function animate(now) {
     const dynTorqueX = -localAccForward * inertiaFactor * 28;
     const dynTorqueZ = localAccSide * inertiaFactor * 28;
 
-    // Centrifugal + swing shear force when rotating a heavy block fast while anchored!
-    const swingShear = heldBlock ? yawSpeed * (blockMass / 120) * (38 + Math.max(0, heldBlock.heightOffset) * 14) : 0;
+    // Total system weight = Robot body mass (75 kg) + carried item/tool mass!
+    const totalMassKg = ROBOT_MASS_KG + blockMass;
+    const moveSpeed = curVel.length();
 
-    // Surface-specific gravity force on the rubber grommet's μ = 1.05 friction fit!
-    const climbSpeed = curVel.length();
+    // Dynamic inertia & swing shear force when moving or turning fast with total mass!
+    const swingShear = yawSpeed * (totalMassKg / 140) * (32 + Math.max(0, heldBlock ? heldBlock.heightOffset : 0) * 14);
+    const speedShear = moveSpeed * totalMassKg * (surface === 'ceiling' ? 0.52 : surface === 'floor' ? 0.42 : 0.45);
+
+    // Surface-specific static gravity load on the rubber grommet's μ = 1.05 friction fit (F_max = μ × N = 1092 N)!
     let surfaceGravityLoad = 0;
     if (surface === 'wall-left' || surface === 'wall-right') {
       // Gravity acts as constant downward SHEAR parallel to the wall!
-      surfaceGravityLoad = ROBOT_WEIGHT_N + blockMass * 0.68 + climbSpeed * 95;
+      surfaceGravityLoad = totalMassKg * 1.05 + speedShear;
     } else if (surface === 'ceiling') {
       // Gravity pulls STRAIGHT OUT of the ceiling hole (axial pull-out — toughest grip test!)
-      surfaceGravityLoad = ROBOT_WEIGHT_N * 1.15 + blockMass * 0.85 + climbSpeed * 105;
+      surfaceGravityLoad = totalMassKg * 1.22 + speedShear;
     }
 
     const totalTorqueX = staticTorqueLocalX + dynTorqueX;
     const totalTorqueZ = staticTorqueLocalZ + dynTorqueZ;
-    // Prevent torque + gravity double-counting while hanging upside-down or climbing walls!
+    // On floor: tipping torque + dynamic locked-crawl shear; on walls/ceiling: total weight gravity + crawl/swing shear!
     currentTorque =
       surface === 'floor'
-        ? Math.hypot(totalTorqueX, totalTorqueZ) + swingShear
-        : surfaceGravityLoad + swingShear * 0.55;
+        ? Math.hypot(totalTorqueX, totalTorqueZ) + swingShear + (anchored ? speedShear * 0.65 : 0)
+        : surfaceGravityLoad + swingShear * 0.45;
 
     const loadRatio = currentTorque / Math.max(1, currentLimit);
     peakLoadPct = Math.max(peakLoadPct, loadRatio * 100);
@@ -1650,14 +1689,13 @@ function animate(now) {
       triggerTopple();
     }
 
-    // Update robot & subtle rack pickup glow + anchor foot alignment snap!
-    if (anchored && surface === 'floor') {
-      // Snap robot gently to the nearest crisp grid hole spacing when locked on floor
+    // When locked and STOPPED on the floor, gently seat pins right over the nearest hole center
+    if (anchored && surface === 'floor' && Math.hypot(curVel.x, curVel.z) < 0.08) {
       const holeStep = 1 / 9.2;
       const snapX = Math.round(robotPos.x / holeStep) * holeStep;
       const snapZ = Math.round(robotPos.z / holeStep) * holeStep;
-      robotPos.x += (snapX - robotPos.x) * Math.min(1, dt * 10);
-      robotPos.z += (snapZ - robotPos.z) * Math.min(1, dt * 10);
+      robotPos.x += (snapX - robotPos.x) * Math.min(1, dt * 8);
+      robotPos.z += (snapZ - robotPos.z) * Math.min(1, dt * 8);
     }
     updateGhostPlacement();
 
@@ -1678,7 +1716,16 @@ function animate(now) {
       document.body.classList.contains('is-touch') || document.body.classList.contains('force-touch');
     const pickBtn = $('tc-pick');
     const pickTxt = $('tc-pick-txt');
-    if (heldBlock) {
+    if (heldBlock && heldBlock.isTool) {
+      pickBtn.classList.toggle('ready-place', surface === 'floor');
+      pickTxt.textContent = surface === 'floor' ? 'SECURE' : 'HOLD';
+      contextPill.innerHTML =
+        surface === 'floor'
+          ? touchUI
+            ? `Tap <strong>SECURE</strong> to bank <strong>${heldBlock.type.name}</strong>!`
+            : `Press <kbd>P</kbd> to secure <strong>${heldBlock.type.name}</strong> (${heldBlock.type.mass} kg) on deck!`
+          : `Carrying <strong>${heldBlock.type.name}</strong> — move slowly to Floor deck to secure!`;
+    } else if (heldBlock) {
       if (ghostTarget && ghostTarget.valid) {
         pickBtn.classList.add('ready-place');
         pickTxt.textContent = 'PLACE';
@@ -1753,7 +1800,7 @@ function animate(now) {
     orientRobotToSurface();
     robot.updatePose({
       time,
-      moveSpeed: surface === 'floor' && anchored ? 0 : curVel.length(),
+      moveSpeed: curVel.length(),
       walkPhase,
       holding: Boolean(heldBlock),
       holdHeightOffset: heldBlock ? heldBlock.heightOffset : 0,

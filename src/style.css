@@ -1074,6 +1074,23 @@ body.is-touch .ctrl-desk-only {
   margin-top: 8px;
 }
 
+.pd-mass-row {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: #a8d8ff;
+  background: rgba(56, 232, 255, 0.08);
+  border: 1px solid rgba(56, 232, 255, 0.22);
+  border-radius: 5px;
+  padding: 3px 6px;
+  margin-bottom: 6px;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.pd-mass-row strong {
+  color: #ffffff;
+}
+
 .pd-force-row {
   display: flex;
   justify-content: space-between;
