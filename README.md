@@ -12,6 +12,15 @@ node server.js
 
 Then open http://127.0.0.1:3000 in your browser.
 
+## Tests & Coverage
+
+Zero-dependency unit tests using Node.js's built-in test runner and V8 coverage:
+
+```bash
+npm test
+npm run test:coverage
+```
+
 ## Deploy to AWS Amplify
 
 This repo includes [amplify.yml](amplify.yml) so AWS Amplify Hosting deploys cleanly in seconds with no `npm install` or bundler required:

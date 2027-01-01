@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --import ./tests/register-three-mock.mjs --test",
+    "test:coverage": "node --import ./tests/register-three-mock.mjs --test --experimental-test-coverage --test-coverage-include=\"src/*.js\""
   }
 }

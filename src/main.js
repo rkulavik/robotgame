@@ -10,15 +10,33 @@ import {
 } from './blocks.js';
 import { createTeslaRobot } from './robot.js';
 import {
-  buildEnvironment,
   DECK_SIZE,
-  BUILD_PAD_CENTER,
   BUILD_PAD_HALF,
   WALL_X,
   CEILING_Y,
   CLIMB_Z_MIN,
   CLIMB_Z_MAX,
-} from './environment.js';
+  UNANCHORED_LIMIT,
+  ANCHOR_MULTIPLIER,
+  TOPPLE_ANGLE,
+  MU_RUBBER_STEEL,
+  NORMAL_CLAMP_FORCE,
+  MAX_GROMMET_GRIP,
+  ROBOT_MASS_KG,
+  cellKey,
+  gridToWorldCoords,
+  worldToGridXZ,
+  hitsFloorRack,
+  isOnCeilingDeck,
+  getSurfaceLabel,
+  getSurfaceDiagramAngle,
+  getAvailableSurfaceTransition,
+  computeMoveSpeedMax,
+  computeFrictionForce,
+  stepSlipProgress,
+  evaluatePlacement,
+} from './physics.js';
+import { buildEnvironment, BUILD_PAD_CENTER } from './environment.js';
 import { sound } from './audio.js';
 
 // ---- RENDERER & SCENE ----
@@ -65,15 +83,6 @@ function spawnBurst(origin, count, color, speed = 2.0, upward = 1.2, life = 0.55
 
 // ---- GAME STATE ----
 const CAM_MODES = ['Follow', 'Pin Close-Up', 'Build View'];
-const UNANCHORED_LIMIT = 210; // N·m equivalent: mono safe, domino risky, 3-4 cube blocks demand anchoring!
-const ANCHOR_MULTIPLIER = 5.2; // Expanding rubber pin massively boosts stability limit
-const TOPPLE_ANGLE = 0.62; // ~35.5 degrees -> topple over!
-
-// Surface climbing & Rubber Insert Coefficient of Friction (μ) constants
-const MU_RUBBER_STEEL = 1.05; // Static coefficient of friction of expanded elastomer grommet inside 1" steel hole
-const NORMAL_CLAMP_FORCE = 1040; // Radial clamping force (N) produced by expanding rubber grommet
-const MAX_GROMMET_GRIP = MU_RUBBER_STEEL * NORMAL_CLAMP_FORCE; // 1092 N static friction capacity!
-const ROBOT_MASS_KG = 75; // Tesla Optimus-style humanoid robot body mass (kg)
 const collectedTools = new Set(); // Wall & ceiling tool IDs safely brought back & secured!
 
 let surface = 'floor'; // 'floor' | 'wall-left' | 'wall-right' | 'ceiling'
@@ -319,28 +328,9 @@ function showToast(msg, duration = 2.4) {
   toastTimer = duration;
 }
 
-// ---- GRID / BUILD HELPERS ----
-function cellKey(x, y, z) {
-  return `${x},${y},${z}`;
-}
-
 function gridToWorld(gx, gy, gz) {
-  return new THREE.Vector3(
-    BUILD_PAD_CENTER.x + gx * CELL_SIZE,
-    gy * CELL_SIZE,
-    BUILD_PAD_CENTER.z + gz * CELL_SIZE
-  );
-}
-
-function worldToGridXZ(wx, wz) {
-  return {
-    gx: Math.round((wx - BUILD_PAD_CENTER.x) / CELL_SIZE),
-    gz: Math.round((wz - BUILD_PAD_CENTER.z) / CELL_SIZE),
-  };
-}
-
-function isInsidePad(gx, gz) {
-  return Math.abs(gx) <= BUILD_PAD_HALF && Math.abs(gz) <= BUILD_PAD_HALF;
+  const p = gridToWorldCoords(gx, gy, gz);
+  return new THREE.Vector3(p.x, p.y, p.z);
 }
 
 function rebuildBlueprintHologram() {
@@ -470,42 +460,14 @@ function updateGhostPlacement() {
   const targetWorld = robotPos.clone().addScaledVector(forward, reachDist);
   const { gx, gz } = worldToGridXZ(targetWorld.x, targetWorld.z);
 
-  // Determine vertical layer: smart-snap onto highest occupied cell under the footprint,
-  // plus any manual height offset the player chose with Q / E.
-  let autoY = 0;
-  for (const [cx, cy, cz] of heldBlock.cells) {
-    const wx = gx + cx;
-    const wz = gz + cz;
-    if (cy === 0) {
-      // Find tallest existing cell at (wx, wz)
-      for (let ty = 8; ty >= 0; ty--) {
-        if (occupiedCells.has(cellKey(wx, ty, wz))) {
-          autoY = Math.max(autoY, ty + 1);
-          break;
-        }
-      }
-    }
-  }
-  const gy = Math.max(0, Math.min(8, autoY + heldBlock.heightOffset));
-
-  // Check pad bounds, collisions, and physical support
-  let inPad = true;
-  let collision = false;
-  let supported = false;
-  const worldCells = [];
-
-  for (const [cx, cy, cz] of heldBlock.cells) {
-    const wx = gx + cx;
-    const wy = gy + cy;
-    const wz = gz + cz;
-    worldCells.push([wx, wy, wz]);
-
-    if (!isInsidePad(wx, wz)) inPad = false;
-    if (occupiedCells.has(cellKey(wx, wy, wz))) collision = true;
-    if (wy === 0 || occupiedCells.has(cellKey(wx, wy - 1, wz))) supported = true;
-  }
-
-  const valid = inPad && !collision && supported;
+  const evalRes = evaluatePlacement({
+    cells: heldBlock.cells,
+    gx,
+    gz,
+    heightOffset: heldBlock.heightOffset,
+    occupiedCells,
+  });
+  const { gy, worldCells, valid, inPad, collision, supported } = evalRes;
   const wp = gridToWorld(gx, gy, gz);
   ghostGroup.visible = true;
   ghostGroup.position.set(wp.x, wp.y, wp.z);
@@ -553,20 +515,6 @@ function findNearestPlacedBlock(maxDist = 2.55) {
   return best;
 }
 
-function getSurfaceLabel(surf = surface) {
-  if (surf === 'wall-left') return 'WEST WALL';
-  if (surf === 'wall-right') return 'EAST WALL';
-  if (surf === 'ceiling') return 'CEILING';
-  return 'FLOOR';
-}
-
-function getSurfaceDiagramAngle(surf = surface) {
-  if (surf === 'wall-left') return -90; // Pin points LEFT (-X) into West Wall
-  if (surf === 'wall-right') return 90; // Pin points RIGHT (+X) into East Wall
-  if (surf === 'ceiling') return 180; // Upside-down hanging from Ceiling (+Y)!
-  return 0;
-}
-
 function updateSurfaceHUD() {
   const lbl = getSurfaceLabel(surface);
   surfaceChip.textContent = lbl;
@@ -583,19 +531,15 @@ function updateSurfaceHUD() {
 }
 
 function orientRobotToSurface() {
-  // Rotate robot root so its local +Y points along the surface normal and local +Z points along yaw
   const up = surfaceNormal.clone().normalize();
   const baseForward = new THREE.Vector3();
   if (surface === 'floor') {
     baseForward.set(Math.sin(robotYaw), 0, Math.cos(robotYaw));
   } else if (surface === 'ceiling') {
-    // Walking upside-down on ceiling deck!
     baseForward.set(Math.sin(robotYaw), 0, -Math.cos(robotYaw));
   } else if (surface === 'wall-left') {
-    // Standing horizontally out from West Wall (local +Y = +X)
     baseForward.set(0, Math.cos(robotYaw), Math.sin(robotYaw));
   } else {
-    // Standing horizontally out from East Wall (local +Y = -X)
     baseForward.set(0, Math.cos(robotYaw), -Math.sin(robotYaw));
   }
   const right = new THREE.Vector3().crossVectors(up, baseForward).normalize();
@@ -604,28 +548,8 @@ function orientRobotToSurface() {
   robot.root.quaternion.setFromRotationMatrix(m);
 }
 
-/**
- * Returns the nearest valid surface transition when the player stands near a seam!
- */
 function getAvailableTransition() {
-  if (state !== 'playing') return null;
-  if (surface === 'floor') {
-    if (robotPos.z >= CLIMB_Z_MIN + 0.3 && robotPos.z <= CLIMB_Z_MAX - 0.3) {
-      if (robotPos.x <= -WALL_X + 1.45) {
-        return { target: 'wall-left', label: 'West Wall' };
-      }
-      if (robotPos.x >= WALL_X - 1.45) {
-        return { target: 'wall-right', label: 'East Wall' };
-      }
-    }
-  } else if (surface === 'wall-left' || surface === 'wall-right') {
-    if (robotPos.y <= 1.25) return { target: 'floor', label: 'Floor Deck' };
-    if (robotPos.y >= CEILING_Y - 1.25) return { target: 'ceiling', label: 'Perforated Ceiling' };
-  } else if (surface === 'ceiling') {
-    if (robotPos.x <= -WALL_X + 1.45) return { target: 'wall-left', label: 'West Wall' };
-    if (robotPos.x >= WALL_X - 1.45) return { target: 'wall-right', label: 'East Wall' };
-  }
-  return null;
+  return getAvailableSurfaceTransition(surface, robotPos, state);
 }
 
 function handleSurfaceTransition() {
@@ -1440,15 +1364,12 @@ function animate(now) {
 
     const inputLen = Math.hypot(inputX, inputZ);
     const inputMag = Math.min(1, inputLen);
-    const isClimbing = surface !== 'floor';
-    // Moving while LOCKED (L) is now allowed on ALL surfaces — you MUST move slowly to avoid slipping!
-    const moveSpeedMax = (
-      isClimbing
-        ? (heldBlock ? 1.35 : 1.95)
-        : anchored
-          ? (heldBlock ? 1.05 : 1.35)
-          : (heldBlock ? 2.65 : 3.7)
-    ) * inputMag;
+    const moveSpeedMax = computeMoveSpeedMax({
+      surface,
+      anchored,
+      holding: Boolean(heldBlock),
+      inputMag,
+    });
     let desiredVx = 0;
     let desiredVz = 0;
     let desiredVy = 0;
@@ -1497,9 +1418,8 @@ function animate(now) {
       const nextZ = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.4, CLIMB_Z_MAX - 0.4);
 
       // Clean AABB check around the left & right metal racks so you can walk past them onto the walls!
-      const hitsRack = (px, pz) => pz > -7.35 && pz < 3.45 && Math.abs(px) > 3.12 && Math.abs(px) < 5.35;
-      if (!hitsRack(nextX, robotPos.z)) robotPos.x = nextX;
-      if (!hitsRack(robotPos.x, nextZ)) robotPos.z = nextZ;
+      if (!hitsFloorRack(nextX, robotPos.z)) robotPos.x = nextX;
+      if (!hitsFloorRack(robotPos.x, nextZ)) robotPos.z = nextZ;
 
       const speed = Math.hypot(curVel.x, curVel.z);
       if (speed > 0.2) {
@@ -1520,9 +1440,8 @@ function animate(now) {
       const nextX = THREE.MathUtils.clamp(robotPos.x + curVel.x * dt, -WALL_X + 0.85, WALL_X - 0.85);
       const nextZ = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.85, CLIMB_Z_MAX - 0.85);
       // Stay on the solid perforated ceiling panels (left/right runways OR central bridge!)
-      const onCeilingDeck = (px, pz) => Math.abs(px) >= WALL_X - 5.4 || Math.abs(pz) <= 2.45;
-      if (onCeilingDeck(nextX, robotPos.z)) robotPos.x = nextX;
-      if (onCeilingDeck(robotPos.x, nextZ)) robotPos.z = nextZ;
+      if (isOnCeilingDeck(nextX, robotPos.z)) robotPos.x = nextX;
+      if (isOnCeilingDeck(robotPos.x, nextZ)) robotPos.z = nextZ;
       const cSpeed = Math.hypot(curVel.x, curVel.z);
       if (cSpeed > 0.18) {
         walkPhase += dt * (3.8 + cSpeed * 1.6);
@@ -1564,44 +1483,31 @@ function animate(now) {
     const dynTorqueX = -localAccForward * inertiaFactor * 28;
     const dynTorqueZ = localAccSide * inertiaFactor * 28;
 
-    // Total system weight = Robot body mass (75 kg) + carried item/tool mass!
-    const totalMassKg = ROBOT_MASS_KG + blockMass;
-    const moveSpeed = curVel.length();
-
-    // Dynamic inertia & swing shear force when moving or turning fast with total mass!
-    const swingShear = yawSpeed * (totalMassKg / 140) * (32 + Math.max(0, heldBlock ? heldBlock.heightOffset : 0) * 14);
-    const speedShear = moveSpeed * totalMassKg * (surface === 'ceiling' ? 0.52 : surface === 'floor' ? 0.42 : 0.45);
-
-    // Surface-specific static gravity load on the rubber grommet's μ = 1.05 friction fit (F_max = μ × N = 1092 N)!
-    let surfaceGravityLoad = 0;
-    if (surface === 'wall-left' || surface === 'wall-right') {
-      // Gravity acts as constant downward SHEAR parallel to the wall!
-      surfaceGravityLoad = totalMassKg * 1.05 + speedShear;
-    } else if (surface === 'ceiling') {
-      // Gravity pulls STRAIGHT OUT of the ceiling hole (axial pull-out — toughest grip test!)
-      surfaceGravityLoad = totalMassKg * 1.22 + speedShear;
-    }
-
     const totalTorqueX = staticTorqueLocalX + dynTorqueX;
     const totalTorqueZ = staticTorqueLocalZ + dynTorqueZ;
-    // On floor: tipping torque + dynamic locked-crawl shear; on walls/ceiling: total weight gravity + crawl/swing shear!
-    currentTorque =
-      surface === 'floor'
-        ? Math.hypot(totalTorqueX, totalTorqueZ) + swingShear + (anchored ? speedShear * 0.65 : 0)
-        : surfaceGravityLoad + swingShear * 0.45;
+    const frictionRes = computeFrictionForce({
+      surface,
+      anchored,
+      itemMassKg: blockMass,
+      heightOffset: heldBlock ? heldBlock.heightOffset : 0,
+      moveSpeed: curVel.length(),
+      yawSpeed,
+      totalTorqueX,
+      totalTorqueZ,
+    });
+    currentTorque = frictionRes.appliedForce;
 
     const loadRatio = currentTorque / Math.max(1, currentLimit);
     peakLoadPct = Math.max(peakLoadPct, loadRatio * 100);
 
     // Friction-fit grommet slip check when anchored!
     if (anchored) {
+      frictionSlip = stepSlipProgress(frictionSlip, loadRatio, dt);
+      if (loadRatio > 0.88 && time - lastSlipScreech > 0.24) {
+        lastSlipScreech = time;
+        sound.playSlipScreech();
+      }
       if (loadRatio > 0.88) {
-        const slipRate = Math.min(1.6, (loadRatio - 0.84) * 1.35);
-        frictionSlip = Math.min(1, frictionSlip + slipRate * dt);
-        if (time - lastSlipScreech > 0.24) {
-          lastSlipScreech = time;
-          sound.playSlipScreech();
-        }
         // Automatically pop the cross-section diagram back up so the player sees the grommet slipping!
         if (pinDiagram.classList.contains('hidden')) {
           pinDiagramDismissed = false;
@@ -1609,8 +1515,6 @@ function animate(now) {
           pinAnimElapsed = 1.3;
         }
         pinDiagramTimer = Math.max(pinDiagramTimer, 2.4);
-      } else {
-        frictionSlip = Math.max(0, frictionSlip - dt * 0.55);
       }
 
       // If friction fit fails completely -> pin rips out of the hole & robot crashes/falls!
