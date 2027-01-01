@@ -8,7 +8,16 @@ import {
   computeCellsCOM,
 } from './blocks.js';
 import { createTeslaRobot } from './robot.js';
-import { buildEnvironment, DECK_SIZE, BUILD_PAD_CENTER, BUILD_PAD_HALF } from './environment.js';
+import {
+  buildEnvironment,
+  DECK_SIZE,
+  BUILD_PAD_CENTER,
+  BUILD_PAD_HALF,
+  WALL_X,
+  CEILING_Y,
+  CLIMB_Z_MIN,
+  CLIMB_Z_MAX,
+} from './environment.js';
 import { sound } from './audio.js';
 
 // ---- RENDERER & SCENE ----
@@ -59,7 +68,19 @@ const UNANCHORED_LIMIT = 210; // N·m equivalent: mono safe, domino risky, 3-4 c
 const ANCHOR_MULTIPLIER = 5.2; // Expanding rubber pin massively boosts stability limit
 const TOPPLE_ANGLE = 0.62; // ~35.5 degrees -> topple over!
 
-let state = 'menu'; // 'menu' | 'playing' | 'gameover' | 'win'
+// Surface climbing & Rubber Insert Coefficient of Friction (μ) constants
+const MU_RUBBER_STEEL = 1.05; // Static coefficient of friction of expanded elastomer grommet inside 1" steel hole
+const NORMAL_CLAMP_FORCE = 1040; // Radial clamping force (N) produced by expanding rubber grommet
+const MAX_GROMMET_GRIP = MU_RUBBER_STEEL * NORMAL_CLAMP_FORCE; // 1092 N static friction capacity!
+const ROBOT_WEIGHT_N = 320; // Robot weight force under station gravity (N)
+
+let surface = 'floor'; // 'floor' | 'wall-left' | 'wall-right' | 'ceiling'
+let surfaceNormal = new THREE.Vector3(0, 1, 0);
+let fallVelY = 0;
+let fallRotSpeed = 0;
+let fallOriginSurface = 'floor';
+
+let state = 'menu'; // 'menu' | 'playing' | 'falling' | 'gameover' | 'win'
 let gameMode = 'blueprint'; // 'blueprint' | 'free'
 let blueprintIndex = 0;
 let camModeIndex = 0;
@@ -152,6 +173,11 @@ const tiltAngleEl = $('tilt-angle');
 const keyLegend = $('key-legend');
 const pinDiagram = $('pin-diagram');
 const pdTitle = $('pd-title');
+const pdSurfaceBadge = $('pd-surface-badge');
+const pdSceneRot = $('pd-scene-rot');
+const pdMuText = $('pd-mu-text');
+const pdForceLabel = $('pd-force-label');
+const surfaceChip = $('surface-chip');
 const pdPinAssembly = $('pd-pin-assembly');
 const pdGrommet = $('pd-grommet');
 const pdWallLeft = $('pd-wall-left');
@@ -244,9 +270,16 @@ function updatePinDiagramVisual(forceVal, maxGrip, loadRatio, dt, time) {
   pdGripPct.textContent = `${pct}%`;
   pdBarFill.style.width = `${Math.min(100, pct)}%`;
 
-  if (toppleCause === 'slip' && state === 'gameover') {
+  // Rotate the inner mechanical SVG schematic to match Floor (0°), West Wall (-90°), East Wall (90°), or Ceiling (180°)!
+  pdSceneRot.setAttribute('transform', `rotate(${getSurfaceDiagramAngle(surface)} 130 78)`);
+
+  if (toppleCause === 'slip' && (state === 'gameover' || state === 'falling')) {
     pdTitle.textContent = 'FRICTION LOST!';
     pdStatusText.textContent = 'Grommet slipped out of hole!';
+    pdBarFill.style.background = 'linear-gradient(90deg, #ff5f40, #ff2040)';
+  } else if (toppleCause === 'unlock' && (state === 'gameover' || state === 'falling')) {
+    pdTitle.textContent = 'PIN RELEASED!';
+    pdStatusText.textContent = 'Unlocked in mid-air — falling!';
     pdBarFill.style.background = 'linear-gradient(90deg, #ff5f40, #ff2040)';
   } else if (isSlipping) {
     pdTitle.textContent = 'GROMMET SLIPPING!';
@@ -416,7 +449,7 @@ function setGhostTint(colorHex) {
  * Evaluates where the held block will snap in front of the robot on the Build Pad.
  */
 function updateGhostPlacement() {
-  if (!heldBlock || !ghostGroup || state !== 'playing') {
+  if (!heldBlock || !ghostGroup || state !== 'playing' || surface !== 'floor') {
     ghostTarget = null;
     if (ghostGroup) ghostGroup.visible = false;
     return;
@@ -483,8 +516,11 @@ function findNearestRackSlot(maxDist = 2.6) {
   let bestDist = maxDist;
   for (const slot of env.rackSlots) {
     if (!slot.mesh) continue;
-    const leftSlotDist = Math.hypot(robotPos.x - slot.worldPos.x, robotPos.z - slot.worldPos.z);
-    const d = Math.min(leftSlotDist, Math.hypot(robotPos.x - slot.pickupPos.x, robotPos.z - slot.pickupPos.z));
+    // Match surface so you climb the wall / hang from the ceiling to collect blocks mounted there!
+    if (slot.surface !== surface) continue;
+    const d1 = robotPos.distanceTo(slot.worldPos);
+    const d2 = robotPos.distanceTo(slot.pickupPos);
+    const d = Math.min(d1, d2);
     if (d < bestDist) {
       bestDist = d;
       best = slot;
@@ -508,7 +544,200 @@ function findNearestPlacedBlock(maxDist = 2.55) {
   return best;
 }
 
+function getSurfaceLabel(surf = surface) {
+  if (surf === 'wall-left') return 'WEST WALL';
+  if (surf === 'wall-right') return 'EAST WALL';
+  if (surf === 'ceiling') return 'CEILING';
+  return 'FLOOR';
+}
+
+function getSurfaceDiagramAngle(surf = surface) {
+  if (surf === 'wall-left') return -90; // Pin points LEFT (-X) into West Wall
+  if (surf === 'wall-right') return 90; // Pin points RIGHT (+X) into East Wall
+  if (surf === 'ceiling') return 180; // Upside-down hanging from Ceiling (+Y)!
+  return 0;
+}
+
+function updateSurfaceHUD() {
+  const lbl = getSurfaceLabel(surface);
+  surfaceChip.textContent = lbl;
+  surfaceChip.classList.toggle('wall', surface === 'wall-left' || surface === 'wall-right');
+  surfaceChip.classList.toggle('ceiling', surface === 'ceiling');
+  pdSurfaceBadge.textContent = lbl;
+  pdMuText.textContent = `μ = ${MU_RUBBER_STEEL.toFixed(2)}`;
+  pdForceLabel.textContent =
+    surface === 'ceiling'
+      ? 'AXIAL PULL (μ·N)'
+      : surface === 'floor'
+        ? 'FRICTION FORCE (μ·N)'
+        : 'WALL SHEAR (μ·N)';
+}
+
+function orientRobotToSurface() {
+  // Rotate robot root so its local +Y points along the surface normal and local +Z points along yaw
+  const up = surfaceNormal.clone().normalize();
+  const baseForward = new THREE.Vector3();
+  if (surface === 'floor') {
+    baseForward.set(Math.sin(robotYaw), 0, Math.cos(robotYaw));
+  } else if (surface === 'ceiling') {
+    // Walking upside-down on ceiling deck!
+    baseForward.set(Math.sin(robotYaw), 0, -Math.cos(robotYaw));
+  } else if (surface === 'wall-left') {
+    // Standing horizontally out from West Wall (local +Y = +X)
+    baseForward.set(0, Math.cos(robotYaw), Math.sin(robotYaw));
+  } else {
+    // Standing horizontally out from East Wall (local +Y = -X)
+    baseForward.set(0, Math.cos(robotYaw), -Math.sin(robotYaw));
+  }
+  const right = new THREE.Vector3().crossVectors(up, baseForward).normalize();
+  const fwd = new THREE.Vector3().crossVectors(right, up).normalize();
+  const m = new THREE.Matrix4().makeBasis(right, up, fwd);
+  robot.root.quaternion.setFromRotationMatrix(m);
+}
+
+/**
+ * Returns the nearest valid surface transition when the player stands near a seam!
+ */
+function getAvailableTransition() {
+  if (state !== 'playing') return null;
+  if (surface === 'floor') {
+    if (robotPos.z >= CLIMB_Z_MIN + 0.3 && robotPos.z <= CLIMB_Z_MAX - 0.3) {
+      if (robotPos.x <= -WALL_X + 1.45) {
+        return { target: 'wall-left', label: 'West Wall' };
+      }
+      if (robotPos.x >= WALL_X - 1.45) {
+        return { target: 'wall-right', label: 'East Wall' };
+      }
+    }
+  } else if (surface === 'wall-left' || surface === 'wall-right') {
+    if (robotPos.y <= 1.25) return { target: 'floor', label: 'Floor Deck' };
+    if (robotPos.y >= CEILING_Y - 1.25) return { target: 'ceiling', label: 'Perforated Ceiling' };
+  } else if (surface === 'ceiling') {
+    if (robotPos.x <= -WALL_X + 1.45) return { target: 'wall-left', label: 'West Wall' };
+    if (robotPos.x >= WALL_X - 1.45) return { target: 'wall-right', label: 'East Wall' };
+  }
+  return null;
+}
+
+function handleSurfaceTransition() {
+  if (state !== 'playing') return;
+  const trans = getAvailableTransition();
+  if (!trans) {
+    sound.playError();
+    showToast('Move next to a glowing wall or ceiling seam to climb (F)');
+    return;
+  }
+  const next = trans.target;
+  surface = next;
+  frictionSlip = 0;
+
+  // Transitioning onto a wall or ceiling ALWAYS locks rubber grommet pins first (alternate-foot transfer!)
+  if (next === 'wall-left') {
+    surfaceNormal.set(1, 0, 0);
+    robotPos.x = -WALL_X + 0.02;
+    robotPos.y = Math.max(1.0, Math.min(CEILING_Y - 1.0, robotPos.y === 0 ? 1.15 : CEILING_Y - 1.15));
+    robotYaw = 0; // face UP the wall (+Y)
+    anchored = true;
+    anchorProgress = 0.85;
+  } else if (next === 'wall-right') {
+    surfaceNormal.set(-1, 0, 0);
+    robotPos.x = WALL_X - 0.02;
+    robotPos.y = Math.max(1.0, Math.min(CEILING_Y - 1.0, robotPos.y === 0 ? 1.15 : CEILING_Y - 1.15));
+    robotYaw = 0;
+    anchored = true;
+    anchorProgress = 0.85;
+  } else if (next === 'ceiling') {
+    surfaceNormal.set(0, -1, 0);
+    robotPos.x = THREE.MathUtils.clamp(robotPos.x, -WALL_X + 1.1, WALL_X - 1.1);
+    robotPos.y = CEILING_Y - 0.02;
+    robotYaw = 0;
+    anchored = true;
+    anchorProgress = 0.9;
+  } else {
+    // Stepping safely back down onto the perforated steel floor!
+    surfaceNormal.set(0, 1, 0);
+    robotPos.x = robotPos.x < 0 ? -WALL_X + 1.15 : WALL_X - 1.15;
+    robotPos.y = 0;
+    robotYaw = Math.PI * 0.5 * (robotPos.x < 0 ? 1 : -1);
+    anchored = false;
+    anchorProgress = 0;
+  }
+
+  sound.playAnchorLock();
+  spawnBurst(robotPos.clone(), 16, next === 'ceiling' ? 0xc088ff : 0x2ee58d, 1.8, 0.9, 0.55);
+  shakeAmount = Math.max(shakeAmount, 0.1);
+  updateSurfaceHUD();
+  updateAnchorHUD();
+  if (next !== 'floor') {
+    openPinDiagram(99); // Keep visible while climbing/hanging so player monitors μ friction live!
+    showToast(`Anchored onto ${trans.label} — μ=${MU_RUBBER_STEEL.toFixed(2)} friction fit active!`);
+  } else {
+    pinDiagram.classList.add('hidden');
+    showToast('Returned to the Floor Deck');
+  }
+}
+
+function triggerFallFromSurface(cause = 'slip') {
+  if (state !== 'playing') return;
+  fallOriginSurface = surface;
+  toppleCause = cause;
+  anchored = false;
+  updateAnchorHUD();
+  sound.playPinPopOut();
+  spawnBurst(robotPos.clone(), 24, cause === 'slip' ? 0xff7a1a : 0xff4c61, 3.2, 1.4, 0.75);
+  updatePinDiagramVisual(currentTorque, MAX_GROMMET_GRIP, Math.max(1.05, currentTorque / MAX_GROMMET_GRIP), 0.016, performance.now() * 0.001);
+
+  if (heldBlock) {
+    const wp = new THREE.Vector3();
+    heldBlock.mesh.getWorldPosition(wp);
+    robot.holdAnchor.remove(heldBlock.mesh);
+    heldBlock.mesh.position.copy(wp);
+    scene.add(heldBlock.mesh);
+    droppedBlock = {
+      mesh: heldBlock.mesh,
+      vel: new THREE.Vector3((Math.random() - 0.5) * 2.0, -0.5, (Math.random() - 0.5) * 2.0),
+      rotVel: new THREE.Vector3(3.1, 1.8, -2.6),
+    };
+    heldBlock = null;
+    updateHeldCard();
+  }
+  if (ghostGroup) {
+    scene.remove(ghostGroup);
+    ghostGroup = null;
+  }
+
+  // Push robot slightly away from the wall/ceiling as it drops!
+  robotPos.x += surfaceNormal.x * 0.45;
+  surface = 'floor';
+  surfaceNormal.set(0, 1, 0);
+  fallVelY = -1.2;
+  fallRotSpeed = 4.2 * (Math.random() > 0.5 ? 1 : -1);
+  state = 'falling';
+  showToast(cause === 'slip' ? '⚠ FRICTION FIT SLIPPED — FALLING!' : '⚠ UNLOCKED IN MID-AIR — FALLING!');
+}
+
 function handleToggleAnchor() {
+  if (state !== 'playing') return;
+  // If unlocking while hanging from the ceiling or high on a wall -> gravity drops you!
+  if (anchored && (surface === 'ceiling' || ((surface === 'wall-left' || surface === 'wall-right') && robotPos.y >= 2.2))) {
+    triggerFallFromSurface('unlock');
+    return;
+  }
+  if (anchored && (surface === 'wall-left' || surface === 'wall-right') && robotPos.y < 2.2) {
+    // Low on wall: safe hop down onto the perforated steel floor!
+    surface = 'floor';
+    surfaceNormal.set(0, 1, 0);
+    robotPos.x = robotPos.x < 0 ? -WALL_X + 1.1 : WALL_X - 1.1;
+    robotPos.y = 0;
+    anchored = false;
+    anchorProgress = 0;
+    sound.playAnchorUnlock();
+    updateSurfaceHUD();
+    updateAnchorHUD();
+    pinDiagram.classList.add('hidden');
+    showToast('Dropped safely from low wall to floor deck');
+    return;
+  }
   if (state !== 'playing') return;
   anchored = !anchored;
   if (anchored) {
@@ -553,16 +782,20 @@ function handlePickupOrPlace() {
         pickedAt: performance.now(),
       };
 
-      // Remove from rack & trigger gantry restock shortly
+      // Remove from rack/mount & trigger restock shortly
       slot.rackGroup.remove(slot.mesh);
       slot.mesh = null;
-      slot.restockTimer = 1.8;
+      slot.restockTimer = slot.restockDuration || 1.8;
 
       sound.playPickup();
       rebuildGhost();
 
       // Immediate warning kick if unanchored & heavy!
-      if (!anchored && slot.type.mass >= 350) {
+      if (slot.surface === 'ceiling') {
+        showToast(`Overhead collect! ${slot.type.name} (${slot.type.mass} kg) — crawl slowly!`, 3.2);
+      } else if (slot.surface !== 'floor') {
+        showToast(`Wall collect! ${slot.type.name} (${slot.type.mass} kg) — watch wall shear!`, 3.2);
+      } else if (!anchored && slot.type.mass >= 350) {
         showToast(`⚠ ${slot.type.mass} kg is VERY heavy — press L to anchor NOW!`, 3.0);
         tiltVelX += 0.85;
       } else {
@@ -722,13 +955,13 @@ function updateAnchorHUD() {
   if (anchored) {
     anchorStatus.classList.add('anchored');
     anchorStateEl.textContent = 'LOCKED & ANCHORED';
-    anchorSubEl.textContent = 'Pins seated • Rubber inserts expanded • Press L to unlock';
+    anchorSubEl.textContent = `${getSurfaceLabel(surface)} • μ=${MU_RUBBER_STEEL.toFixed(2)} • Press L to unlock`;
     $('tc-anchor').classList.add('active');
     $('tc-anchor-txt').textContent = 'LOCKED';
   } else {
     anchorStatus.classList.remove('anchored');
     anchorStateEl.textContent = 'UNANCHORED';
-    anchorSubEl.textContent = 'Press L to lock pins into floor holes';
+    anchorSubEl.textContent = `Press L to lock pins • ${getSurfaceLabel(surface)} (μ=${MU_RUBBER_STEEL.toFixed(2)})`;
     $('tc-anchor').classList.remove('active');
     $('tc-anchor-txt').textContent = 'ANCHOR';
   }
@@ -773,11 +1006,15 @@ function triggerTopple() {
   $('go-mass').textContent = `${totalMass} kg`;
   $('go-peak').textContent = `${Math.round(peakLoadPct)}%`;
   $('gameover-reason').textContent =
-    toppleCause === 'slip'
-      ? 'Friction fit FAILED! Heavy load + fast movement caused the rubber grommet to slip out of the floor hole — you fell!'
-      : anchored
-        ? 'Even with floor pins locked, extreme cantilevered load exceeded maximum rubber grommet grip!'
-        : 'Excessive torque pulled the center of mass outside the unanchored boot footprint. Lock your pins with L first!';
+    toppleCause === 'unlock'
+      ? `You unlocked the rubber grommet while on the ${getSurfaceLabel(fallOriginSurface)} — gravity dropped you onto the deck!`
+      : toppleCause === 'slip'
+        ? fallOriginSurface === 'floor'
+          ? 'Friction fit FAILED! Heavy load + fast movement caused the rubber grommet to slip out of the floor hole — you fell!'
+          : `Friction fit FAILED on the ${getSurfaceLabel(fallOriginSurface)} (μ=${MU_RUBBER_STEEL.toFixed(2)})! Load + speed exceeded static grip — you fell!`
+        : anchored
+          ? 'Even with floor pins locked, extreme cantilevered load exceeded maximum rubber grommet grip!'
+          : 'Excessive torque pulled the center of mass outside the unanchored boot footprint. Lock your pins with L first!';
 
   setTimeout(() => {
     if (state === 'gameover') gameoverOverlay.classList.remove('hidden');
@@ -820,6 +1057,12 @@ function resetRobot(keepBuild = false) {
   robotPos.set(0, 0, 2.2);
   robotYaw = Math.PI;
   prevRobotYaw = Math.PI;
+  surface = 'floor';
+  surfaceNormal.set(0, 1, 0);
+  fallVelY = 0;
+  fallRotSpeed = 0;
+  fallOriginSurface = 'floor';
+  robot.root.quaternion.identity();
   prevVel.set(0, 0, 0);
   curVel.set(0, 0, 0);
   anchored = false;
@@ -827,6 +1070,7 @@ function resetRobot(keepBuild = false) {
   frictionSlip = 0;
   toppleCause = 'torque';
   pinDiagram.classList.add('hidden');
+  updateSurfaceHUD();
   tiltX = 0;
   tiltZ = 0;
   tiltVelX = 0;
@@ -860,6 +1104,7 @@ window.addEventListener('keydown', (e) => {
   if (state === 'playing') {
     if (code === 'KeyL') handleToggleAnchor();
     else if (code === 'KeyP') handlePickupOrPlace();
+    else if (code === 'KeyF') handleSurfaceTransition();
     else if (code === 'KeyR') handleRotate('y');
     else if (code === 'KeyT') handleRotate('x');
     else if (code === 'KeyQ') handleHeight(-1);
@@ -1004,6 +1249,7 @@ bindTouchBtn('tc-rot', () => handleRotate('y'));
 bindTouchBtn('tc-flip', () => handleRotate('x'));
 bindTouchBtn('tc-down', () => handleHeight(-1));
 bindTouchBtn('tc-up', () => handleHeight(1));
+bindTouchBtn('tc-climb', handleSurfaceTransition);
 
 // Optional toggle button to preview/hide touch controls on any device
 $('btn-touch-toggle').addEventListener('click', () => {
@@ -1157,53 +1403,95 @@ function animate(now) {
 
     const inputLen = Math.hypot(inputX, inputZ);
     const inputMag = Math.min(1, inputLen);
-    const moveSpeedMax = (heldBlock ? 2.65 : 3.7) * inputMag;
+    const isClimbing = surface !== 'floor';
+    const moveSpeedMax = (isClimbing ? (heldBlock ? 1.55 : 2.15) : heldBlock ? 2.65 : 3.7) * inputMag;
     let desiredVx = 0;
     let desiredVz = 0;
+    let desiredVy = 0;
 
     if (inputLen > 0.04) {
       inputX /= inputLen;
       inputZ /= inputLen;
 
-      if (!anchored) {
+      if (surface === 'floor') {
+        if (!anchored) {
+          desiredVx = inputX * moveSpeedMax;
+          desiredVz = inputZ * moveSpeedMax;
+          const targetYaw = Math.atan2(inputX, inputZ);
+          let diff = targetYaw - robotYaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          robotYaw += diff * Math.min(1, dt * 9.5);
+        } else {
+          const targetYaw = Math.atan2(inputX, inputZ);
+          let diff = targetYaw - robotYaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          robotYaw += diff * Math.min(1, dt * 4.5);
+          tiltVelX += 0.08 * dt;
+        }
+      } else if (surface === 'wall-left' || surface === 'wall-right') {
+        // Crawling vertically on the perforated wall (W = climb UP, S = climb DOWN, A/D = sidestep Z)
+        desiredVy = -inputZ * moveSpeedMax;
+        desiredVz = inputX * moveSpeedMax * (surface === 'wall-left' ? -1 : 1);
+        const targetYaw = Math.atan2(desiredVz * (surface === 'wall-left' ? 1 : -1), desiredVy);
+        let diff = targetYaw - robotYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        robotYaw += diff * Math.min(1, dt * 7.5);
+      } else if (surface === 'ceiling') {
+        // Crawling upside-down on the perforated overhead ceiling deck!
         desiredVx = inputX * moveSpeedMax;
         desiredVz = inputZ * moveSpeedMax;
-
-        // Smoothly turn robot to face travel direction
-        const targetYaw = Math.atan2(inputX, inputZ);
+        const targetYaw = Math.atan2(inputX, -inputZ);
         let diff = targetYaw - robotYaw;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        robotYaw += diff * Math.min(1, dt * 9.5);
-      } else {
-        // Locked into floor holes! Pressing move rotates upper aim smoothly so you can place around yourself
-        const targetYaw = Math.atan2(inputX, inputZ);
-        let diff = targetYaw - robotYaw;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        robotYaw += diff * Math.min(1, dt * 4.5);
-        // Subtle bracing torque feel against locked boots
-        tiltVelX += 0.08 * dt;
+        robotYaw += diff * Math.min(1, dt * 7.5);
       }
     }
 
     prevVel.copy(curVel);
-    const accelRate = anchored ? 14 : 9.0;
+    const accelRate = anchored && surface === 'floor' ? 14 : 8.5;
     curVel.x += (desiredVx - curVel.x) * Math.min(1, dt * accelRate);
+    curVel.y += (desiredVy - curVel.y) * Math.min(1, dt * accelRate);
     curVel.z += (desiredVz - curVel.z) * Math.min(1, dt * accelRate);
 
-    if (!anchored) {
-      robotPos.x += curVel.x * dt;
-      robotPos.z += curVel.z * dt;
-      robotPos.x = THREE.MathUtils.clamp(robotPos.x, -2.92, 2.92);
-      robotPos.z = THREE.MathUtils.clamp(robotPos.z, -6.2, DECK_SIZE / 2 - 1.4);
+    if (surface === 'floor' && !anchored) {
+      const nextX = THREE.MathUtils.clamp(robotPos.x + curVel.x * dt, -WALL_X + 0.55, WALL_X - 0.55);
+      const nextZ = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.4, CLIMB_Z_MAX - 0.4);
 
-      const speed = curVel.length();
+      // Clean AABB check around the left & right metal racks so you can walk past them onto the walls!
+      const hitsRack = (px, pz) => pz > -7.35 && pz < 3.45 && Math.abs(px) > 3.12 && Math.abs(px) < 5.35;
+      if (!hitsRack(nextX, robotPos.z)) robotPos.x = nextX;
+      if (!hitsRack(robotPos.x, nextZ)) robotPos.z = nextZ;
+
+      const speed = Math.hypot(curVel.x, curVel.z);
       if (speed > 0.25) {
         walkPhase += dt * (4.4 + speed * 1.45);
         if (Math.abs(Math.sin(walkPhase)) > 0.96) {
           sound.playStep(Boolean(heldBlock));
         }
+      }
+    } else if (surface === 'wall-left' || surface === 'wall-right') {
+      robotPos.y = THREE.MathUtils.clamp(robotPos.y + curVel.y * dt, 0.55, CEILING_Y - 0.55);
+      robotPos.z = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.7, CLIMB_Z_MAX - 0.7);
+      const cSpeed = Math.hypot(curVel.y, curVel.z);
+      if (cSpeed > 0.18) {
+        walkPhase += dt * (3.8 + cSpeed * 1.6);
+        if (Math.abs(Math.sin(walkPhase)) > 0.96) sound.playStep(true);
+      }
+    } else if (surface === 'ceiling') {
+      const nextX = THREE.MathUtils.clamp(robotPos.x + curVel.x * dt, -WALL_X + 0.85, WALL_X - 0.85);
+      const nextZ = THREE.MathUtils.clamp(robotPos.z + curVel.z * dt, CLIMB_Z_MIN + 0.85, CLIMB_Z_MAX - 0.85);
+      // Stay on the solid perforated ceiling panels (left/right runways OR central bridge!)
+      const onCeilingDeck = (px, pz) => Math.abs(px) >= WALL_X - 5.4 || Math.abs(pz) <= 2.45;
+      if (onCeilingDeck(nextX, robotPos.z)) robotPos.x = nextX;
+      if (onCeilingDeck(robotPos.x, nextZ)) robotPos.z = nextZ;
+      const cSpeed = Math.hypot(curVel.x, curVel.z);
+      if (cSpeed > 0.18) {
+        walkPhase += dt * (3.8 + cSpeed * 1.6);
+        if (Math.abs(Math.sin(walkPhase)) > 0.96) sound.playStep(true);
       }
     }
 
@@ -1244,9 +1532,24 @@ function animate(now) {
     // Centrifugal + swing shear force when rotating a heavy block fast while anchored!
     const swingShear = heldBlock ? yawSpeed * (blockMass / 120) * (38 + Math.max(0, heldBlock.heightOffset) * 14) : 0;
 
+    // Surface-specific gravity force on the rubber grommet's μ = 1.05 friction fit!
+    const climbSpeed = curVel.length();
+    let surfaceGravityLoad = 0;
+    if (surface === 'wall-left' || surface === 'wall-right') {
+      // Gravity acts as constant downward SHEAR parallel to the wall!
+      surfaceGravityLoad = ROBOT_WEIGHT_N + blockMass * 0.68 + climbSpeed * 95;
+    } else if (surface === 'ceiling') {
+      // Gravity pulls STRAIGHT OUT of the ceiling hole (axial pull-out — toughest grip test!)
+      surfaceGravityLoad = ROBOT_WEIGHT_N * 1.15 + blockMass * 0.85 + climbSpeed * 105;
+    }
+
     const totalTorqueX = staticTorqueLocalX + dynTorqueX;
     const totalTorqueZ = staticTorqueLocalZ + dynTorqueZ;
-    currentTorque = Math.hypot(totalTorqueX, totalTorqueZ) + swingShear;
+    // Prevent torque + gravity double-counting while hanging upside-down or climbing walls!
+    currentTorque =
+      surface === 'floor'
+        ? Math.hypot(totalTorqueX, totalTorqueZ) + swingShear
+        : surfaceGravityLoad + swingShear * 0.55;
 
     const loadRatio = currentTorque / Math.max(1, currentLimit);
     peakLoadPct = Math.max(peakLoadPct, loadRatio * 100);
@@ -1271,15 +1574,19 @@ function animate(now) {
         frictionSlip = Math.max(0, frictionSlip - dt * 0.55);
       }
 
-      // If friction fit fails completely -> pin rips out of the floor hole & robot crashes!
+      // If friction fit fails completely -> pin rips out of the hole & robot crashes/falls!
       if (frictionSlip >= 1.0) {
-        toppleCause = 'slip';
-        updatePinDiagramVisual(currentTorque, currentLimit, loadRatio, dt, time);
-        anchored = false;
-        updateAnchorHUD();
-        sound.playPinPopOut();
-        spawnBurst(robotPos.clone().add(new THREE.Vector3(0, 0.14, 0)), 20, 0xff7a1a, 3.0, 2.4, 0.7);
-        triggerTopple();
+        if (surface !== 'floor') {
+          triggerFallFromSurface('slip');
+        } else {
+          toppleCause = 'slip';
+          updatePinDiagramVisual(currentTorque, currentLimit, loadRatio, dt, time);
+          anchored = false;
+          updateAnchorHUD();
+          sound.playPinPopOut();
+          spawnBurst(robotPos.clone().add(new THREE.Vector3(0, 0.14, 0)), 20, 0xff7a1a, 3.0, 2.4, 0.7);
+          triggerTopple();
+        }
       } else if (loadRatio >= 0.65 && !pinDiagramDismissed) {
         if (pinDiagram.classList.contains('hidden')) {
           pinDiagram.classList.remove('hidden');
@@ -1289,9 +1596,9 @@ function animate(now) {
       }
     }
 
-    // Auto-hide diagram smoothly after engage timer expires (unless force is high / slipping!)
+    // Auto-hide diagram smoothly after engage timer expires (keep visible on walls/ceiling or high shear!)
     if (!pinDiagram.classList.contains('hidden') && !pinDiagramDismissed) {
-      if (anchored && loadRatio < 0.65 && frictionSlip < 0.05) {
+      if (surface === 'floor' && anchored && loadRatio < 0.65 && frictionSlip < 0.05) {
         pinDiagramTimer -= dt;
         if (pinDiagramTimer <= 0) {
           pinDiagram.classList.add('hidden');
@@ -1344,15 +1651,19 @@ function animate(now) {
     }
 
     // Update robot & subtle rack pickup glow + anchor foot alignment snap!
-    if (anchored) {
-      // Snap robot gently to the nearest crisp grid hole spacing when locked so pins look seated DEAD-CENTER in holes!
-      const holeStep = 1 / 9.2; // visual grid alignment
+    if (anchored && surface === 'floor') {
+      // Snap robot gently to the nearest crisp grid hole spacing when locked on floor
+      const holeStep = 1 / 9.2;
       const snapX = Math.round(robotPos.x / holeStep) * holeStep;
       const snapZ = Math.round(robotPos.z / holeStep) * holeStep;
       robotPos.x += (snapX - robotPos.x) * Math.min(1, dt * 10);
       robotPos.z += (snapZ - robotPos.z) * Math.min(1, dt * 10);
     }
     updateGhostPlacement();
+
+    const trans = getAvailableTransition();
+    const climbBtn = $('tc-climb');
+    if (climbBtn) climbBtn.classList.toggle('ready', Boolean(trans));
 
     const nearRack = !heldBlock ? findNearestRackSlot(2.9) : null;
     if (nearRack !== lastRackPromptSlot) {
@@ -1385,6 +1696,10 @@ function animate(now) {
             ? `Move to build pad • tap <strong>ANCHOR</strong> if heavy`
             : `Carry to the glowing build pad • <kbd>L</kbd> Anchor if heavy • <kbd>P</kbd> Drop/Place`;
       }
+    } else if (trans) {
+      contextPill.innerHTML = touchUI
+        ? `Tap <strong>CLIMB</strong> to transition onto <strong>${trans.label}</strong> (μ=${MU_RUBBER_STEEL.toFixed(2)})`
+        : `Press <kbd>F</kbd> to climb onto <strong>${trans.label}</strong> (μ=${MU_RUBBER_STEEL.toFixed(2)} friction fit)`;
     } else if (nearRack) {
       pickBtn.classList.add('ready-place');
       pickTxt.textContent = 'PICK';
@@ -1433,12 +1748,12 @@ function animate(now) {
     const by = THREE.MathUtils.clamp((tiltX / TOPPLE_ANGLE) * maxPx, -maxPx, maxPx);
     bubbleDot.style.transform = `translate(calc(-50% + ${bx}px), calc(-50% + ${by}px))`;
 
-    // Update articulated Tesla robot rig
+    // Update articulated Tesla robot rig aligned cleanly to floor, wall, or upside-down ceiling!
     robot.root.position.copy(robotPos);
-    robot.root.rotation.y = robotYaw;
+    orientRobotToSurface();
     robot.updatePose({
       time,
-      moveSpeed: anchored ? 0 : curVel.length(),
+      moveSpeed: surface === 'floor' && anchored ? 0 : curVel.length(),
       walkPhase,
       holding: Boolean(heldBlock),
       holdHeightOffset: heldBlock ? heldBlock.heightOffset : 0,
@@ -1448,12 +1763,26 @@ function animate(now) {
       loadRatio,
       toppled: false,
     });
+  } else if (state === 'falling') {
+    // Dramatic mid-air fall after unlocking or slipping off the wall / ceiling!
+    fallVelY -= 9.8 * dt;
+    robotPos.y = Math.max(0, robotPos.y + fallVelY * dt);
+    robot.root.position.copy(robotPos);
+    robot.root.rotation.x += fallRotSpeed * dt;
+    robot.root.rotation.z += fallRotSpeed * 0.45 * dt;
+    if (robotPos.y <= 0.02) {
+      robotPos.y = 0;
+      robot.root.quaternion.identity();
+      shakeAmount = 0.55;
+      state = 'playing';
+      triggerTopple();
+    }
   } else if (state === 'gameover') {
     // Dramatic slow topple crash onto the perforated floor!
     topplePhase = Math.min(1, topplePhase + dt * 2.1);
     const eased = 1 - Math.pow(1 - topplePhase, 2);
     robot.root.position.copy(robotPos);
-    robot.root.rotation.y = robotYaw;
+    orientRobotToSurface();
     robot.updatePose({
       time,
       moveSpeed: 0,
@@ -1498,23 +1827,51 @@ function animate(now) {
     if (mode === 'Follow') {
       const dist = 6.9 * camZoom;
       const yaw = camOrbitYaw;
-      const pitch = 0.42 + camOrbitPitch;
-      camTargetPos.set(
-        robotPos.x + Math.sin(yaw) * Math.cos(pitch) * dist,
-        robotPos.y + Math.sin(pitch) * dist + 1.0,
-        robotPos.z + Math.cos(yaw) * Math.cos(pitch) * dist
-      );
-      lookAtPos.set(robotPos.x, 1.25, robotPos.z - 0.6);
+      if (surface === 'ceiling') {
+        // Dramatic upward angle showing the Tesla robot hanging upside-down from the perforated ceiling!
+        camTargetPos.set(
+          robotPos.x * 0.55 + Math.sin(yaw) * dist * 0.55,
+          Math.max(1.2, 2.2 - camOrbitPitch * 2.2),
+          robotPos.z + Math.cos(yaw) * dist * 0.72
+        );
+        lookAtPos.set(robotPos.x, CEILING_Y - 0.65, robotPos.z);
+      } else if (surface === 'wall-left' || surface === 'wall-right') {
+        // Pull camera toward bay center looking squarely at the robot climbing the perforated wall!
+        const inward = surface === 'wall-left' ? 1 : -1;
+        camTargetPos.set(
+          robotPos.x + inward * 6.2 * camZoom,
+          Math.max(1.4, robotPos.y + 0.6 + camOrbitPitch * 2.0),
+          robotPos.z + Math.sin(yaw) * 4.5 + 2.8
+        );
+        lookAtPos.set(robotPos.x, robotPos.y, robotPos.z);
+      } else {
+        const pitch = 0.42 + camOrbitPitch;
+        camTargetPos.set(
+          robotPos.x + Math.sin(yaw) * Math.cos(pitch) * dist,
+          robotPos.y + Math.sin(pitch) * dist + 1.0,
+          robotPos.z + Math.cos(yaw) * Math.cos(pitch) * dist
+        );
+        lookAtPos.set(robotPos.x, 1.25, robotPos.z - 0.6);
+      }
     } else if (mode === 'Pin Close-Up') {
-      // Dramatic low angle straight at the robot's boots, floor holes, pins, and expanding orange rubber inserts!
+      // Close-up right at the robot's boots, holes, and rubber inserts — adapts to Floor, Wall, or Ceiling!
       const dist = 2.15 * camZoom;
-      const yaw = robotYaw + 0.72 + camOrbitYaw;
-      camTargetPos.set(
-        robotPos.x + Math.sin(yaw) * dist,
-        Math.max(0.28, 0.52 + camOrbitPitch * 1.1),
-        robotPos.z + Math.cos(yaw) * dist
-      );
-      lookAtPos.set(robotPos.x, 0.18, robotPos.z);
+      if (surface === 'wall-left' || surface === 'wall-right') {
+        const inward = surface === 'wall-left' ? 1 : -1;
+        camTargetPos.set(robotPos.x + inward * dist, robotPos.y + 0.25, robotPos.z + 1.2);
+        lookAtPos.set(robotPos.x, robotPos.y, robotPos.z);
+      } else if (surface === 'ceiling') {
+        camTargetPos.set(robotPos.x + 1.4, CEILING_Y - 1.35, robotPos.z + 1.4);
+        lookAtPos.set(robotPos.x, CEILING_Y - 0.12, robotPos.z);
+      } else {
+        const yaw = robotYaw + 0.72 + camOrbitYaw;
+        camTargetPos.set(
+          robotPos.x + Math.sin(yaw) * dist,
+          Math.max(0.28, 0.52 + camOrbitPitch * 1.1),
+          robotPos.z + Math.cos(yaw) * dist
+        );
+        lookAtPos.set(robotPos.x, 0.18, robotPos.z);
+      }
     } else {
       // Build Overhead view for crisp reverse-Tetris alignment
       const dist = 9.8 * camZoom;

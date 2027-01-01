@@ -30,6 +30,7 @@ This repo includes [amplify.yml](amplify.yml) so AWS Amplify Hosting deploys cle
 - **R** — Rotate held block 90° horizontally
 - **T** — Tilt / flip held block 90° vertically
 - **Q / E** — Lower / raise hold height
+- **F** — Climb onto perforated **Walls** & hang upside-down from the **Ceiling** when beside a glowing seam (real rubber-grommet `μ = 1.05` friction fit!)
 - **C** — Cycle camera (*Follow* / *Pin Close-Up* / *Build View*)
 - **Mouse Drag / Wheel** — Orbit & zoom
 - **H** — Toggle compact controls legend
@@ -38,7 +39,7 @@ This repo includes [amplify.yml](amplify.yml) so AWS Amplify Hosting deploys cle
 - **Left Virtual Thumbstick** — Walk & turn (pivots aim while anchored)
 - **ANCHOR** button — Lock / Unlock floor anchor pins & expanding rubber inserts
 - **PICK / PLACE / DROP** button — Grab or place blocks
-- **ROT / FLIP / LOW / HIGH** buttons — Orient & adjust block height
+- **ROT / FLIP / LOW / HIGH / CLIMB** buttons — Orient blocks & climb onto Walls / Ceiling
 - **1-Finger Drag / 2-Finger Pinch** — Orbit & zoom camera
 - **🎥** button — Cycle camera (*Follow* / *Pin Close-Up* / *Build View*)
 - **🎮** button — Show / hide touch controls overlay anytime on desktop too
